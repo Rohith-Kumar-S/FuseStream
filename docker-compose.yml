@@ -78,6 +78,35 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql
 
+  # Live feed pollers (Step 2): one service per feed so one failing can't stop the others
+  poller-bikes:
+    &poller
+    build:
+      context: ./pollers
+    image: datafusion-pollers:local
+    container_name: poller-bikes
+    command: ["python", "bikes.py"]
+    restart: unless-stopped
+    environment:
+      TZ: UTC
+      KAFKA_BOOTSTRAP: rk-kafka:29093
+      RAW_ROOT: /data/raw
+      USER_AGENT: datafusion-course-project
+    volumes:
+      - ./data/raw:/data/raw
+    depends_on:
+      - rk-kafka
+
+  poller-mbta:
+    <<: *poller
+    container_name: poller-mbta
+    command: ["python", "mbta.py"]
+
+  poller-weather:
+    <<: *poller
+    container_name: poller-weather
+    command: ["python", "weather.py"]
+
 volumes:
   streaming_data:
   mongo_data:

@@ -21,3 +21,6 @@ datafusion/spark-warehouse/
 # Pipeline exports written by the download target
 datafusion/*.csv
 datafusion/*.parquet
+
+# pytest
+.pytest_cache/
