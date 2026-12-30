@@ -1,0 +1,295 @@
+# DataFusion Plan
+
+## Goal
+
+Rework the DataFusion course project so it can join several live data sources owned by different organizations, catch bad records, and repair itself when a source changes its schema.
+
+The demo use case is Boston mobility. It answers one question.
+
+> Which Bluebikes stations are running out of bikes, and is a train delay or the weather happening at the same time?
+
+The table shows conditions side by side. It does not prove that a delay caused a shortage, so don't claim that in the UI, README or video.
+
+The deliverable is **one recorded video**. There is no live demo, hosting or deployment.
+
+## How to work on this
+
+1. Build in a new repo and reuse code from the old DataFusion repo. Never edit the old repo. Ask for its path if it isn't given.
+2. Do one step at a time. Before each step, say what you will change and wait for approval.
+3. After each step, show how to verify it and wait for confirmation before moving on.
+4. Do not add features, dependencies or design changes that aren't in this plan. Suggest them and wait.
+5. Where this plan says **verify**, check it against the real code or data and don't assume.
+6. Keep secrets in `.env` and out of git.
+
+## Environment
+
+1. Windows machine with an RTX 3070 Ti and 8 GB of VRAM.
+2. Run Kafka, MongoDB, PostgreSQL and Spark in Docker so nothing depends on a Windows Spark install.
+3. The LLM is a local open model and must fit in 8 GB of VRAM.
+
+## The old project
+
+This comes from the August 2025 project report, so **verify** it against the old repo.
+
+1. Streamlit app with six pages covering ingest, process, fuse, target, build pipeline and execute pipeline.
+2. PySpark processing with the Kafka connector `spark-sql-kafka-0-10_2.12:3.3.0`.
+3. MongoDB database `datafusion` storing sources, rules and pipeline metadata.
+4. Rule operations are cast, rename, filter, drop, fill, explode, flatten and save.
+5. Fusion supports inner, outer, left and right joins on matching keys only.
+6. Outputs are local download, console and PostgreSQL over JDBC.
+7. Several pipelines can run at once through Python threads.
+
+## Data sources
+
+| Source | URL | Notes |
+|---|---|---|
+| Bluebikes feed index | `https://gbfs.lyft.com/gbfs/1.1/bos/gbfs.json` | GBFS version 1.1, `ttl` of 60 seconds |
+| Bluebikes status | `https://gbfs.lyft.com/gbfs/1.1/bos/en/station_status.json` | Live |
+| Bluebikes stations | `https://gbfs.lyft.com/gbfs/1.1/bos/en/station_information.json` | Static, has coordinates |
+| MBTA trip updates | `https://cdn.mbta.com/realtime/TripUpdates.json` | Live, JSON version of GTFS Realtime |
+| MBTA static schedule | `https://cdn.mbta.com/MBTA_GTFS.zip` | Static, stops and schedules. **Verify** URL |
+| Weather | `https://api.weather.gov/stations/KBOS/observations/latest` | Live, roughly hourly. **Verify** URL and required `User-Agent` header |
+
+Read the Bluebikes Data License Agreement before committing any raw data. Keep `data/raw/` in `.gitignore` by default.
+
+## Architecture
+
+```
+Bluebikes ─┐
+MBTA ──────┼─> pollers ──┬─> raw files ──> replay script ─┐
+Weather ───┘             │                                │
+                         └────────> Kafka <───────────────┘
+                                      │
+                               DataFusion (Spark)
+                          rules > checks > window join
+                                 │             │
+                            PostgreSQL     quarantine
+                                 │         (MongoDB)
+                            Streamlit
+```
+
+## Output table
+
+Table name is `station_conditions`, with one row per station per bike snapshot. The key is `station_id` plus `event_time`.
+
+| Column | Meaning |
+|---|---|
+| `event_time` | Time of the bike snapshot |
+| `station_id`, `station_name`, `lat`, `lon` | Bike station |
+| `bikes_available`, `docks_available` | From Bluebikes |
+| `nearest_stop`, `stop_distance_m` | From the lookup table |
+| `train_delay_min` | Delay of the next train at that stop |
+| `temp_c`, `is_raining` | From weather |
+
+Spark 4.0 changed how timestamps map to PostgreSQL over JDBC. Create the table with an explicit type for `event_time` and don't let the JDBC writer choose it. Use UTC everywhere: in the Spark session time zone, the database and stored values.
+
+---
+
+## Phase 1. Live streams joined into one table
+
+### Step 0. Set up the new repo
+
+1. Read the old repo and list each part as reuse as is, reuse with changes, or leave behind, with a short reason. Wait for approval before copying anything.
+2. Recommend whether to stay on Spark 3.3 or move to a newer version. Cover what would break and whether it makes the window join in Step 5 easier. Wait for a decision.
+3. Copy only the approved parts, start all services with Docker Compose, and run one old batch pipeline to prove the reused code works.
+
+### Step 1. Sample the feeds
+
+Pull one response from each source and save it in `samples/`. Report the fields, update rate, response size and timestamp format.
+
+Answer these two questions before continuing.
+
+1. Can train delay be calculated by comparing predicted arrival times with the static schedule? If subway trips don't match the schedule reliably, propose using minutes until the next train and wait for a decision.
+2. Which field should be the event time for each source? The suggested defaults are feed `last_updated` for bikes, feed or trip timestamp for MBTA, and observation time for weather.
+
+### Step 2. Pollers
+
+Write one small poller per live feed.
+
+1. Publish to Kafka topics `live.bikes`, `live.mbta` and `live.weather`.
+2. Append the same messages to compressed files in `data/raw/<source>/<date>/`.
+3. Send one message per bike station and one per MBTA trip, since a full MBTA response may exceed Kafka's default message limit.
+4. Keep only MBTA rapid transit routes.
+5. Leave the nested MBTA structure as it is so DataFusion does the exploding and flattening.
+6. Log failed requests and retry. One feed failing must not stop the others.
+
+Every message uses this wrapper.
+
+```json
+{
+  "source": "bikes",
+  "event_time": "2027-01-05T13:15:00Z",
+  "fetched_at": "2027-01-05T13:15:04Z",
+  "payload": {}
+}
+```
+
+Once this works, leave the pollers running through at least one full weekday to capture both rush hours. Later steps can continue while they run.
+
+### Step 3. Replay script
+
+The script reads the raw files and publishes them to Kafka in `event_time` order.
+
+1. Options are date, start time, end time and speed, such as 30x.
+2. Keep the original `event_time` on every message.
+3. Publish to separate topics `replay.bikes`, `replay.mbta` and `replay.weather`, with separate Spark checkpoints. Mixing old and live timestamps in one stream would cause valid records to be dropped as late.
+
+### Step 4. Station lookup
+
+A batch job matches each bike station to its nearest rapid transit stop by straight line distance.
+
+1. Leave the stop empty if none is within 500 m. Make that distance configurable.
+2. MBTA predictions may use platform IDs, so map each platform to its parent station.
+
+### Step 5. Time window join
+
+Add this as a new fusion type next to the existing joins. The bike snapshot drives the join, and every bike row must be kept.
+
+| Joined source | Match | Time rule |
+|---|---|---|
+| Trains | `nearest_stop` | Latest record from the 10 minutes before the snapshot |
+| Weather | All stations | Latest record from the 2 hours before the snapshot |
+
+1. Always use `event_time`, never arrival time.
+2. Leave train or weather columns empty when nothing matches.
+3. Never match a record from after the snapshot.
+4. Spark 3.3 has limits on chaining stateful streaming operations. **Verify** what the version chosen in Step 0 supports, compare at least two approaches such as time buckets and `foreachBatch`, and get approval before coding.
+5. Write to PostgreSQL as an upsert on the table key so reruns don't create duplicates.
+6. If `foreachBatch` is used, it must wait briefly for matching train and weather records before joining a bike snapshot, so a replay gives the same table every time.
+
+### Step 6. Dashboard page
+
+Add one Streamlit page showing the latest `station_conditions` rows, sorted by fewest bikes, with a simple map. Show whether the data is live or replayed, and the replay speed.
+
+### Phase 1 is done when
+
+1. All three live feeds run together and fill `station_conditions`.
+2. A replayed rush hour produces the same table each time it runs.
+3. Unit tests on small hand made data cover matching, missing, late and future records in the window join.
+4. The batch pipeline from Step 0 still works.
+
+---
+
+## Phase 2. Checks and quarantine
+
+### Step 7. Checks
+
+Each source gets a target schema with a type, description and constraints per field. Start with required, minimum, maximum and allowed values.
+
+Add a check that fails any value that was present before a cast and null after it, so bad optional values aren't hidden.
+
+### Step 8. Quarantine
+
+Failed records go to a MongoDB `quarantine` collection with the original record, source, failed check, rule version and status. Good records continue without waiting.
+
+### Step 9. Rule versions
+
+Every change to a rule set creates a new version. Old versions stay available, and each run records which version it used.
+
+### Phase 2 is done when
+
+1. A bad record is quarantined with a clear reason and the pipeline keeps running.
+2. Counts add up for every source, so records in equals passed plus quarantined plus filtered.
+
+---
+
+## Phase 3. LLM written rules and drift repair
+
+The LLM only writes rules. It never processes the full data and is never called while records are being transformed.
+
+### Step 10. New rule operations
+
+Add `trim`, `regex_extract`, `split_take`, `parse_date` and `dedupe`, each with tests. If Step 1 shows any of these aren't needed for this use case, say so before building them.
+
+### Step 11. Choose the local model
+
+1. Shortlist two or three current open models that fit in 8 GB of VRAM when quantized. Check what is available now and don't rely on memory.
+2. Serve them locally with Ollama or something similar, and force the output to match a JSON schema.
+3. Test each one on the same small set of rule writing tasks with known answers. Report valid output rate, correct rules and response time, then wait for a decision.
+
+### Step 12. Rule generator
+
+**Input**
+
+1. A few sample rows from the source.
+2. The target schema with field descriptions and constraints.
+3. The user's instructions in plain language.
+4. Two or three correct output rows, optional.
+5. The list of allowed operations.
+
+**Output**
+
+1. A list of rules using only the allowed operations.
+2. Questions about anything the data can't settle. It must ask and not guess.
+
+**Process**
+
+1. Reject any operation that isn't on the allowed list.
+2. Run the rules on the sample and apply the checks.
+3. If example output rows were given, the result must match them exactly.
+4. Send failures back to the LLM, up to 3 attempts.
+5. Show before and after rows in Streamlit. Nothing is saved until the user approves.
+
+A small model may struggle to write a full rule set at once. If it does, propose generating rules one field at a time before trying anything more complex.
+
+Keep the LLM call behind one function so the model can be changed through config.
+
+### Step 13. Drift repair
+
+1. Trigger when more than 20 percent of a source's records fail checks in one batch, with at least 20 records. Make both numbers configurable.
+2. Send the LLM the current rules, the target schema, and samples from before and after the change.
+3. Show the proposed rule change and its result on quarantined records.
+4. After approval, save a new rule version and use it for new records.
+5. Reprocess the quarantined records as a batch job and upsert them, since they may be too late for the stream.
+
+### Step 14. Drift scenario for testing and the video
+
+Bluebikes publishes GBFS 1.1, while the current major version is 3.0. Add a replay option that switches records partway through to match two real 3.0 changes.
+
+1. `num_bikes_available` becomes `num_vehicles_available`.
+2. Timestamps change from Unix seconds to RFC 3339 text. Apply this to a timestamp inside `payload`, not to the wrapper's `event_time`.
+
+Label this as simulated. Bluebikes has not made this change.
+
+### Phase 3 is done when
+
+1. The generator produces approved, working rules for all three sources.
+2. The drift scenario runs from failure to quarantine, proposal, approval and reprocessing.
+3. After repair, the final table matches a run of the same data without drift.
+4. Results are recorded for the chosen model with the schema alone, with instructions added, and with example rows added. Report the actual numbers, including failures.
+
+---
+
+## Phase 4. Video
+
+Record it from a clean start on one machine.
+
+1. **Live feeds.** Real records arriving in Kafka from all three sources.
+2. **Setup.** Sources, rules and the window join in the DataFusion UI.
+3. **Replay.** A recorded weekday rush hour with the table and map updating. Show the replay speed on screen.
+4. **Drift.** The schema change, quarantine, proposed fix, approval and recovery. Say that the change is simulated.
+
+Parts 1 to 3 can be recorded after Phase 1 if a shorter version is needed sooner.
+
+Update the README with the architecture, how to run it, measured results and known limits. State that it runs on a single machine.
+
+---
+
+## Not in this plan
+
+These are possible later and should not be built now.
+
+1. Packaging as a pip library that takes a DataFrame and returns one.
+2. A pandas engine that is chosen automatically for small data. All demo sources are streams, so they use Spark.
+3. A second city's bike feed.
+4. A model that predicts which stations will run empty.
+5. Integration with Ask & Add.
+6. Sharing rules between model training and serving.
+7. Cloud deployment.
+
+## Decisions made
+
+1. New repo that reuses code from the old one.
+2. A local open model writes the rules in Phase 3.
+3. The pandas engine and pip packaging wait until after the video.
+4. Spark 4.1.4, using the official `spark:4.1.4-scala2.13-java17-python3-ubuntu` image. ANSI mode is off for now.

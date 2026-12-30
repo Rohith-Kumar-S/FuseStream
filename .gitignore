@@ -1,0 +1,21 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.pyc
+
+# Raw feed captures (check the Bluebikes license before committing any)
+data/raw/
+
+# Spark runtime output
+checkpoint_dir/
+spark-warehouse/
+metastore_db/
+derby.log
+datafusion/checkpoint_dir/
+datafusion/spark-warehouse/
+
+# Pipeline exports written by the download target
+datafusion/*.csv
+datafusion/*.parquet
