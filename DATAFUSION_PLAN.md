@@ -86,8 +86,8 @@ Table name is `station_conditions`, with one row per station per bike snapshot. 
 
 | Value | `presentWeather` weather types | `textDescription` contains |
 |---|---|---|
-| `rain` | rain, drizzle, freezing rain, freezing drizzle, thunderstorms with rain | Rain, Drizzle, Showers (not Snow Showers), Thunderstorm |
-| `snow` | snow, snow showers, snow grains, ice pellets | Snow, Snow Showers, Snow Grains, Ice Pellets |
+| `rain` | rain, drizzle, freezing rain, freezing drizzle, thunderstorms with rain, hail | Rain, Drizzle, Showers (not Snow Showers), Thunderstorm, Hail |
+| `snow` | snow, snow showers, snow grains, snow pellets, ice pellets, ice crystals | Snow, Snow Showers, Snow Grains, Snow Pellets, Ice Pellets, Ice Crystals |
 | `mixed` | rain and snow types together | rain and snow words together, such as Rain and Snow |
 | `none` | anything else, including an empty list | anything else, such as Cloudy or Fog |
 
