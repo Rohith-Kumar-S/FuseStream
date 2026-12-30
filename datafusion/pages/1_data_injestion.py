@@ -146,7 +146,7 @@ with imports_col:
     elif "Stream" in selection:
         col1, col2, col3, col4 = st.columns(4, vertical_alignment="bottom")
         data_formats = ["JSON"]
-        stream_from_options = ["kafka", "socket"]
+        stream_from_options = ["kafka"]
         with col1:
             st.selectbox(
                 "Stream from",

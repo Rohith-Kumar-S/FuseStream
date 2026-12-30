@@ -19,17 +19,18 @@ class PipelineUtils:
     def __init__(
         self,
         spark_session=None,
-        datasets_state={},
-        datasetpath_state={},
-        views_state={},
-        temp_datasets_state={},
+        datasets_state=None,
+        datasetpath_state=None,
+        views_state=None,
+        temp_datasets_state=None,
         pipeline_db=None,
     ):
-        self.datasets_state = datasets_state
-        self.datasetpath_state = datasetpath_state
-        self.views_state = views_state
+        # None defaults: a shared {} default would leak state between instances
+        self.datasets_state = {} if datasets_state is None else datasets_state
+        self.datasetpath_state = {} if datasetpath_state is None else datasetpath_state
+        self.views_state = {} if views_state is None else views_state
         self.spark_session_state = spark_session
-        self.temp_datasets_state = temp_datasets_state
+        self.temp_datasets_state = {} if temp_datasets_state is None else temp_datasets_state
         self.dtypes_map = {
             types.IntegerType(): "int",
             types.StringType(): "string",
@@ -328,38 +329,6 @@ class PipelineUtils:
                             F.when(F.col(filter_source) > filter_value, value_to_set).otherwise(fallback)
                         )
                     )
-            case ">":
-                if operation == 'filter':
-                    self.temp_datasets_state[dataset_name] = (
-                        self.temp_datasets_state[dataset_name]
-                        .filter(
-                            F.col(filter_source) >= filter_value
-                        )
-                    )
-                else:
-                    self.temp_datasets_state[dataset_name] = (
-                        self.temp_datasets_state[dataset_name]
-                        .withColumn(
-                            column_name,
-                            F.when(F.col(filter_source) >= filter_value, value_to_set).otherwise(fallback)
-                        )
-                    )
-            case ">":
-                if operation == 'filter':
-                    self.temp_datasets_state[dataset_name] = (
-                        self.temp_datasets_state[dataset_name]
-                        .filter(
-                            F.col(filter_source) > filter_value
-                        )
-                    )
-                else:
-                    self.temp_datasets_state[dataset_name] = (
-                        self.temp_datasets_state[dataset_name]
-                        .withColumn(
-                            column_name,
-                            F.when(F.col(filter_source) > filter_value, value_to_set).otherwise(fallback)
-                        )
-                    )
             case ">=":
                 if operation == 'filter':
                     self.temp_datasets_state[dataset_name] = (
@@ -524,6 +493,13 @@ class PipelineUtils:
                     case "Drop":
                         drop_by = data_map.get("drop_by", "")
                         data_reference = data_map.get("data_reference", [])
+                        if not data_reference:
+                            msg = "Drop skipped: no columns selected."
+                            if from_ui:
+                                st.toast(msg, icon="❗")
+                            else:
+                                print(msg, flush=True)
+                            continue
                         if data_reference[0] == "All":
                             data_reference = self.datasets_state[
                                 dataset_name
@@ -594,7 +570,7 @@ class PipelineUtils:
                                     column_name: value
                                 })
                             )
-                            if from_ui and not value:
+                            if from_ui and value is None:
                                 st.toast(
                                     "Fill operation failed, please check the fill condition.",
                                     icon="❗",
@@ -724,7 +700,7 @@ class PipelineUtils:
         )
         datasets = export_data["datasets"]
         paths = []
-        query = None
+        queries = []  # one unstarted streaming query per streamed dataset
         if export_data["type"] == "download":
             for dataset in datasets:
                 requested_conversion = export_data["conversions"][dataset]
@@ -749,12 +725,14 @@ class PipelineUtils:
             for dataset in datasets:
                 is_part_of_stream = dataset in export_data["part_of_stream"]
                 if is_part_of_stream:
-                    query = (
+                    queries.append(
                         self.temp_datasets_state[dataset]
                         .writeStream.format("console")
                         .outputMode("append")
-                        .option("checkpointLocation", "checkpoint_dir")
-                        # .start()
+                        .option(
+                            "checkpointLocation",
+                            os.path.join("checkpoint_dir", f"console_{dataset}"),
+                        )
                     )
                 # try:
                 #     query.awaitTermination()
@@ -782,7 +760,7 @@ class PipelineUtils:
 
                 if is_part_of_stream:
                     print("Streaming data to JDBC#########################", flush=True)
-                    query = (
+                    queries.append(
                         self.temp_datasets_state[dataset]
                         .writeStream.foreachBatch(device_data_output)
                         .trigger(processingTime="10 seconds")
@@ -790,7 +768,6 @@ class PipelineUtils:
                             "checkpointLocation",
                             os.path.join("checkpoint_dir", dataset),
                         )
-                        # .start()
                     )
                     # try:
                     #     query.awaitTermination()
@@ -798,7 +775,7 @@ class PipelineUtils:
                     #     query.stop()
                 else:
                     device_data_output(self.temp_datasets_state[dataset], 0)
-        return paths, query
+        return paths, queries
 
     def test_spark(self):
         """

@@ -22,19 +22,18 @@ class Pipeline:
         self.dataset_paths = {}
         self.views = {}
         self.temp_datasets = {}
-        self.pipeline_utils = PipelineUtils(spark,
+        self.pipeline_utils = PipelineUtils(self.spark,
                                 self.datasets,
                                 self.dataset_paths,
                                 self.views,
                                 self.temp_datasets)
         self.exported_paths = []
-        self.query = None
+        self.queries = []
         
     def execute(self, pipeline, j, progress_data):
         """Execute the pipeline by running each layer in sequence."""
         self.pipeline = pipeline
         self.run_pipeline(j, progress_data)
-        # return self.exported_paths, self.query
 
     def get_pipeline(self):
         return self.pipeline
@@ -43,9 +42,9 @@ class Pipeline:
         """Return the paths of the datasets exported by the pipeline."""
         return self.exported_paths
     
-    def get_query(self):
-        """Return the query object for the pipeline."""
-        return self.query
+    def get_queries(self):
+        """Return the unstarted streaming queries from every Target layer."""
+        return self.queries
 
     def run_pipeline(self, j, progress_data):
         """Run the pipeline by executing each layer in sequence."""
@@ -80,15 +79,19 @@ class Pipeline:
                 
             elif layer["layer_type"] == "Fusion":
                 print(f"Executing Fusion layer", flush=True)
-                pipeline_utils.fuse_datasets(layer["layer_selection"][0]["fused_dataset_name"],
-                                    layer["layer_selection"][0]["datasets_to_fuse"],
-                                    layer["layer_selection"][0]["fuse_by"],
-                                    layer["layer_selection"][0].get("fuse_on", None),
-                                    layer["layer_selection"][0].get("fuse_how", None))
+                # Run every fusion process in order; later ones may use earlier outputs
+                for fusion in layer["layer_selection"]:
+                    pipeline_utils.fuse_datasets(fusion["fused_dataset_name"],
+                                        fusion["datasets_to_fuse"],
+                                        fusion["fuse_by"],
+                                        fusion.get("fuse_on", None),
+                                        fusion.get("fuse_how", None))
                 print(f"Fusion layer executed successfully with datasets", flush=True)
             elif layer["layer_type"] == "Target":
                 print(f"Executing Target layer", flush=True)
-                self.exported_paths, self.query = pipeline_utils.export_datasets(layer["layer_selection"])
+                paths, queries = pipeline_utils.export_datasets(layer["layer_selection"])
+                self.exported_paths.extend(paths)
+                self.queries.extend(queries)
                 print(f"Target layer executed successfully with datasets exported to {self.exported_paths}", flush=True)
                 
             progress = int(10 + (90 / len(pipeline)) + (i * (90 / len(pipeline))))

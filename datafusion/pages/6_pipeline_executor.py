@@ -89,10 +89,11 @@ def execute_pipeline(selected_pipeline, pipeline_data, j, progress_data, exporte
     engine.execute(pipeline_data, j, progress_data)
     if engine.get_exported_paths():
         exported_paths[j] = engine.get_exported_paths()
-    if engine.get_query():
+    if engine.get_queries():
         print("Starting query execution", flush=True)
-        query[j] = engine.get_query().start()
-        query[j].awaitTermination()
+        query[j] = [q.start() for q in engine.get_queries()]
+        for started in query[j]:
+            started.awaitTermination()
     progress_data[j] = {"progress":100, "status": f"Pipeline {selected_pipeline} executed successfully."}
     print("exported_paths: ", exported_paths, flush=True)
     
@@ -143,7 +144,8 @@ def stop_stream(i, pipe):
     Stop the stream for a specific pipeline.
     """
     if st.session_state.query.get(i, None) is not None:
-        st.session_state.query[i].stop()
+        for started in st.session_state.query[i]:
+            started.stop()
         st.session_state.query[i] = None
         st.session_state.progress_data[i] = {"progress": 100, "status": f"Stream {pipe} stopped"}
         st.session_state.part_of_stream[i] = False
