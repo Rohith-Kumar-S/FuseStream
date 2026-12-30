@@ -296,7 +296,7 @@ Update the README with the architecture, how to run it, measured results and kno
 Known limits to include:
 
 1. At stops shared by several lines, the wait is the soonest train in that direction across all lines.
-2. Weather observations arrive about 15 to 20 minutes late, so live rows may use the previous observation.
+2. Weather observations arrive up to about 25 minutes late, so live rows may use the previous observation.
 
 ---
 
