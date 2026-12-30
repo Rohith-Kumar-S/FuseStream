@@ -5,9 +5,12 @@ USER root
 
 WORKDIR /app
 
-# Use the PySpark and py4j bundled with this Spark build, so they always match
-RUN ln -s "$(ls /opt/spark/python/lib/py4j-*-src.zip)" /opt/spark/python/lib/py4j-src.zip
-ENV PYTHONPATH=/opt/spark/python:/opt/spark/python/lib/py4j-src.zip
+# Use the PySpark and py4j bundled with this Spark build, so they always match.
+# Added through a .pth file, not PYTHONPATH: Streamlit treats PYTHONPATH folders as
+# user code and reloads pyspark on any file change, which breaks the live Spark session.
+RUN ln -s "$(ls /opt/spark/python/lib/py4j-*-src.zip)" /opt/spark/python/lib/py4j-src.zip \
+ && printf '/opt/spark/python\n/opt/spark/python/lib/py4j-src.zip\n' \
+    > "$(python3 -c 'import site; print(site.getsitepackages()[0])')/spark-bundled.pth"
 
 COPY requirements.txt .
 

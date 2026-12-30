@@ -37,29 +37,32 @@ def save_target():
             try:
                 if (
                     "jdbc_url" in st.session_state
-                    and st.session_state["jdbc_url"] != ""
+                    and st.session_state["jdbc_url"].strip() != ""
                 ):
+                    # Trim stray spaces from pasted values (a leading space breaks the JDBC URL)
                     st.session_state.targets[new_target_name]["jdbc_url"] = (
-                        st.session_state["jdbc_url"]
+                        st.session_state["jdbc_url"].strip()
                     )
                 else:
                     raise Exception("JDBC URL cannot be empty.")
 
                 if (
                     "jdbc_table_name" in st.session_state
-                    and st.session_state["jdbc_table_name"] != ""
+                    and st.session_state["jdbc_table_name"].strip() != ""
                 ):
+                    # Trim stray spaces from pasted values (a leading space breaks the JDBC URL)
                     st.session_state.targets[new_target_name]["jdbc_table_name"] = (
-                        st.session_state["jdbc_table_name"]
+                        st.session_state["jdbc_table_name"].strip()
                     )
                 else:
                     raise Exception("JDBC Table Name cannot be empty.")
                 if (
                     "jdbc_username" in st.session_state
-                    and st.session_state["jdbc_username"] != ""
+                    and st.session_state["jdbc_username"].strip() != ""
                 ):
+                    # Trim stray spaces from pasted values (a leading space breaks the JDBC URL)
                     st.session_state.targets[new_target_name]["jdbc_username"] = (
-                        st.session_state["jdbc_username"]
+                        st.session_state["jdbc_username"].strip()
                     )
                 else:
                     raise Exception("JDBC Username cannot be empty.")
@@ -93,7 +96,6 @@ def save_target():
         )
         st.session_state.fusions = {}
         for db_target in db_targets.find({"input_source": st.session_state.input_loaded}):
-            print("Target Source:", db_target, flush=True)
             st.session_state.targets = db_target["value"]
 
 

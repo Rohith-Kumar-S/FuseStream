@@ -4,6 +4,7 @@ from pipeline_engine import Pipeline
 from pipeline_utils import PipelineUtils
 import time
 import threading
+import traceback
 from bson.objectid import ObjectId
 
 pipeline_utils = PipelineUtils(pipeline_db=st.session_state.pipeline_db)
@@ -70,14 +71,12 @@ def generate_pipeline_data(selected_pipeline):
             layer["layer_selection"] = pipeline_utils.get_fusions()[layer["layer_selection"]]
         elif layer["layer_type"] == "Target":
             pipeline_utils.load_targets(input_selected, read_only=True)
-            print("targets:", pipeline_utils.get_targets(), flush=True)
             print("layer_selection:", layer["layer_selection"], flush=True)
             layer["layer_selection"] = pipeline_utils.get_targets()[layer["layer_selection"]]
             part_of_stream = layer["layer_selection"].get("part_of_stream", [])
             if part_of_stream:
                 is_part_of_stream = True
    
-    print(pipeline_data, is_part_of_stream, flush=True)
     return pipeline_data, is_part_of_stream
 
 def execute_pipeline(selected_pipeline, pipeline_data, j, progress_data, exported_paths, query, spark):
@@ -86,14 +85,20 @@ def execute_pipeline(selected_pipeline, pipeline_data, j, progress_data, exporte
     """
     engine = Pipeline(spark=spark)
     progress_data[j] = {"progress":10, "status": f"Pipeline {selected_pipeline} initiated!"}
-    engine.execute(pipeline_data, j, progress_data)
-    if engine.get_exported_paths():
-        exported_paths[j] = engine.get_exported_paths()
-    if engine.get_queries():
-        print("Starting query execution", flush=True)
-        query[j] = [q.start() for q in engine.get_queries()]
-        for started in query[j]:
-            started.awaitTermination()
+    try:
+        engine.execute(pipeline_data, j, progress_data)
+        if engine.get_exported_paths():
+            exported_paths[j] = engine.get_exported_paths()
+        if engine.get_queries():
+            print("Starting query execution", flush=True)
+            query[j] = [q.start() for q in engine.get_queries()]
+            for started in query[j]:
+                started.awaitTermination()
+    except Exception as e:
+        # Without this the thread dies silently and the progress bar never updates
+        traceback.print_exc()
+        progress_data[j] = {"progress": 100, "status": f"Pipeline {selected_pipeline} failed: {e}"}
+        return
     progress_data[j] = {"progress":100, "status": f"Pipeline {selected_pipeline} executed successfully."}
     print("exported_paths: ", exported_paths, flush=True)
     
@@ -207,7 +212,10 @@ with st.container(height=415):
                 st.session_state.child_threads.append(t)
                 st.session_state[f"thread{i}"] = True
             if st.session_state.progress_data.get(i, {}).get('progress', 0) == 100:
-                st.toast(f"Pipeline {pipe} executed successfully!", icon="✅")
+                if "failed" in st.session_state.progress_data[i].get('status', ''):
+                    st.toast(f"Pipeline {pipe} failed. See the status above.", icon="❌")
+                else:
+                    st.toast(f"Pipeline {pipe} executed successfully!", icon="✅")
 
             st.write("---")
     
