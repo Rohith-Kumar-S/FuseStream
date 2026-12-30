@@ -6,9 +6,9 @@ Rework the DataFusion course project so it can join several live data sources ow
 
 The demo use case is Boston mobility. It answers one question.
 
-> Which Bluebikes stations are running out of bikes, and is a train delay or the weather happening at the same time?
+> Which Bluebikes stations are running out of bikes, and is a long wait for the next train or the weather happening at the same time?
 
-The table shows conditions side by side. It does not prove that a delay caused a shortage, so don't claim that in the UI, README or video.
+The table shows conditions side by side. It does not prove that a long wait caused a shortage, so don't claim that in the UI, README or video.
 
 The deliverable is **one recorded video**. There is no live demo, hosting or deployment.
 
@@ -48,7 +48,7 @@ This comes from the August 2025 project report, so **verify** it against the old
 | Bluebikes stations | `https://gbfs.lyft.com/gbfs/1.1/bos/en/station_information.json` | Static, has coordinates |
 | MBTA trip updates | `https://cdn.mbta.com/realtime/TripUpdates.json` | Live, JSON version of GTFS Realtime |
 | MBTA static schedule | `https://cdn.mbta.com/MBTA_GTFS.zip` | Static, stops and schedules. **Verify** URL |
-| Weather | `https://api.weather.gov/stations/KBOS/observations/latest` | Live, roughly hourly. **Verify** URL and required `User-Agent` header |
+| Weather | `https://api.weather.gov/stations/KBOS/observations/latest` | Live. Update rate to be confirmed by the pollers. Works with a generic `User-Agent` (checked in Step 1) |
 
 Read the Bluebikes Data License Agreement before committing any raw data. Keep `data/raw/` in `.gitignore` by default.
 
@@ -78,8 +78,18 @@ Table name is `station_conditions`, with one row per station per bike snapshot. 
 | `station_id`, `station_name`, `lat`, `lon` | Bike station |
 | `bikes_available`, `docks_available` | From Bluebikes |
 | `nearest_stop`, `stop_distance_m` | From the lookup table |
-| `train_delay_min` | Delay of the next train at that stop |
-| `temp_c`, `is_raining` | From weather |
+| `next_train_min_0`, `next_train_min_1` | Minutes until the next predicted train at `nearest_stop`, one column per MBTA `direction_id` (0 and 1) |
+| `temp_c` | From weather |
+| `precipitation` | `none`, `rain`, `snow` or `mixed`, from weather `presentWeather`, then `textDescription`. Empty if both are missing |
+
+`precipitation` mapping. Use `presentWeather` when it is present, and `textDescription` only when it is missing.
+
+| Value | `presentWeather` weather types | `textDescription` contains |
+|---|---|---|
+| `rain` | rain, drizzle, freezing rain, freezing drizzle, thunderstorms with rain | Rain, Drizzle, Showers (not Snow Showers), Thunderstorm |
+| `snow` | snow, snow showers, snow grains, ice pellets | Snow, Snow Showers, Snow Grains, Ice Pellets |
+| `mixed` | rain and snow types together | rain and snow words together, such as Rain and Snow |
+| `none` | anything else, including an empty list | anything else, such as Cloudy or Fog |
 
 Spark 4.0 changed how timestamps map to PostgreSQL over JDBC. Create the table with an explicit type for `event_time` and don't let the JDBC writer choose it. Use UTC everywhere: in the Spark session time zone, the database and stored values.
 
@@ -112,6 +122,8 @@ Write one small poller per live feed.
 4. Keep only MBTA rapid transit routes.
 5. Leave the nested MBTA structure as it is so DataFusion does the exploding and flattening.
 6. Log failed requests and retry. One feed failing must not stop the others.
+7. Event time per source: bikes use the feed's `last_updated`. MBTA uses `header.timestamp` for every trip in a pull, and keeps `trip_update.timestamp` in the payload. Weather uses the observation's `timestamp`.
+8. MBTA messages also carry `snapshot_size` in the wrapper: the number of distinct rapid transit trip IDs in that pull.
 
 Every message uses this wrapper.
 
@@ -143,19 +155,27 @@ A batch job matches each bike station to its nearest rapid transit stop by strai
 
 ### Step 5. Time window join
 
-Add this as a new fusion type next to the existing joins. The bike snapshot drives the join, and every bike row must be kept.
+Add this as a new fusion type next to the existing joins. The bike snapshot drives the join. Filter out stations where `is_installed` or `is_renting` is 0, and keep every other bike row.
 
 | Joined source | Match | Time rule |
 |---|---|---|
-| Trains | `nearest_stop` | Latest record from the 10 minutes before the snapshot |
+| Trains | `nearest_stop` and `direction_id` | Newest full MBTA snapshot at or before the bike snapshot, no more than 5 minutes old |
 | Weather | All stations | Latest record from the 2 hours before the snapshot |
 
-1. Always use `event_time`, never arrival time.
+1. Match records on `event_time`, never on arrival time. Arrival and departure times are only used to compute the wait.
 2. Leave train or weather columns empty when nothing matches.
 3. Never match a record from after the snapshot.
 4. Spark 3.3 has limits on chaining stateful streaming operations. **Verify** what the version chosen in Step 0 supports, compare at least two approaches such as time buckets and `foreachBatch`, and get approval before coding.
 5. Write to PostgreSQL as an upsert on the table key so reruns don't create duplicates.
-6. If `foreachBatch` is used, it must wait briefly for matching train and weather records before joining a bike snapshot, so a replay gives the same table every time.
+6. If `foreachBatch` is used, it must wait briefly for the matching MBTA snapshot before joining a bike snapshot, so a replay gives the same table every time. This applies to trains only. Weather is not waited for.
+7. Within the chosen MBTA snapshot, find the soonest predicted arrival after the bike snapshot's `event_time` for each stop and direction. The wait is that arrival minus the bike snapshot's `event_time`, in minutes.
+8. If a stop has no arrival time, such as the first stop of a trip, use its departure time.
+9. Skip `CANCELED` trips and skipped stops. Keep `ADDED` trips.
+10. Leave a direction's column empty if there is no prediction, including the missing direction at end-of-line stops.
+11. If several lines share a stop, use the soonest train in that direction. List this as a known limit.
+12. An MBTA snapshot is full when the number of distinct trip IDs with its `header.timestamp` reaches its `snapshot_size`, so duplicate messages don't matter. Skip incomplete snapshots.
+13. Join a bike snapshot only after an MBTA snapshot newer than it has arrived. Then use the newest full snapshot at or before the bike snapshot's `event_time`.
+14. If the newest bike `event_time` is 5 minutes past a waiting bike snapshot and no newer MBTA snapshot has arrived, write that row with empty waits. Use event time, not clock time, so replay speed doesn't change the result.
 
 ### Step 6. Dashboard page
 
@@ -273,6 +293,11 @@ Parts 1 to 3 can be recorded after Phase 1 if a shorter version is needed sooner
 
 Update the README with the architecture, how to run it, measured results and known limits. State that it runs on a single machine.
 
+Known limits to include:
+
+1. At stops shared by several lines, the wait is the soonest train in that direction across all lines.
+2. Weather observations arrive about 15 to 20 minutes late, so live rows may use the previous observation.
+
 ---
 
 ## Not in this plan
@@ -293,3 +318,5 @@ These are possible later and should not be built now.
 2. A local open model writes the rules in Phase 3.
 3. The pandas engine and pip packaging wait until after the video.
 4. Spark 4.1.4, using the official `spark:4.1.4-scala2.13-java17-python3-ubuntu` image. ANSI mode is off for now.
+5. Train wait replaces train delay. In Step 1, 166 of 174 subway trip IDs matched the schedule, but predicted times often didn't (Green-E: 30–40% off by more than 10 minutes). So `next_train_min_0` and `next_train_min_1` come from live predictions only.
+6. `precipitation` (`none`, `rain`, `snow`, `mixed`) replaces `is_raining`.

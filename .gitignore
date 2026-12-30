@@ -5,8 +5,10 @@
 __pycache__/
 *.pyc
 
-# Raw feed captures (check the Bluebikes license before committing any)
+# Raw feed captures and Step 1 samples. The Bluebikes license bars publishing
+# the data as a stand-alone dataset, and the MBTA GTFS zip is 25 MB.
 data/raw/
+samples/
 
 # Spark runtime output
 checkpoint_dir/
