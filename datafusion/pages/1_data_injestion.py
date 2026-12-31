@@ -31,32 +31,46 @@ def save_input():
             "source_links"
         ] = st.session_state.source_links
 
-    if "Stream" not in st.session_state.temp_inputs["temp_input"]:
-        st.session_state.temp_inputs["temp_input"]["Stream"] = {}
-    if "stream_from" in st.session_state:
-        st.session_state.temp_inputs["temp_input"]["Stream"][
-            "stream_from"
-        ] = st.session_state.stream_from
-    if "server_spec" in st.session_state:
-        st.session_state.temp_inputs["temp_input"]["Stream"][
-            "server_spec"
-        ] = st.session_state.server_spec
-    if "topic_to_subscribe" in st.session_state:
-        st.session_state.temp_inputs["temp_input"]["Stream"][
-            "topic_to_subscribe"
-        ] = st.session_state.topic_to_subscribe
-    if "stream_format" in st.session_state:
-        st.session_state.temp_inputs["temp_input"]["Stream"][
-            "stream_format"
-        ] = st.session_state.stream_format
-    if "schema_skeleton" in st.session_state:
-        st.session_state.temp_inputs["temp_input"]["Stream"][
-            "schema_skeleton"
-        ] = st.session_state.schema_skeleton
-    if "dataframe_name" in st.session_state:
-        st.session_state.temp_inputs["temp_input"]["Stream"][
-            "dataframe_name"
-        ] = st.session_state.dataframe_name
+
+
+def add_to_input(kind, spec):
+    """Add a stream or table to the input being created, replacing one with the same name."""
+    temp = st.session_state.temp_inputs.setdefault("temp_input", {})
+    items = [x for x in temp.get(kind, []) if x.get("dataframe_name") != spec["dataframe_name"]]
+    items.append(spec)
+    temp[kind] = items
+
+
+def remove_from_input(kind, dataframe_name):
+    temp = st.session_state.temp_inputs.get("temp_input", {})
+    temp[kind] = [x for x in temp.get(kind, []) if x.get("dataframe_name") != dataframe_name]
+    st.session_state.imported_data = [
+        d for d in st.session_state.imported_data if d[0] != dataframe_name
+    ]
+
+
+def show_items(kind, items, columns, removable):
+    """List the streams or tables of an input source."""
+    if not items:
+        st.caption(f"No {kind.lower()} in this input source yet.")
+        return
+    st.dataframe(
+        pd.DataFrame([[x.get(c, "") for c in columns] for x in items], columns=columns),
+        use_container_width=True,
+        hide_index=True,
+    )
+    if removable:
+        c1, c2 = st.columns([3, 1], vertical_alignment="bottom")
+        name = c1.selectbox(
+            f"Remove from {kind.lower()}",
+            options=[x["dataframe_name"] for x in items],
+            key=f"remove_{kind}",
+        )
+        c2.button(
+            "Remove",
+            key=f"remove_{kind}_button",
+            on_click=lambda: remove_from_input(kind, st.session_state[f"remove_{kind}"]),
+        )
 
 
 # sidebar, main = st.columns([2, 9], vertical_alignment="top")
@@ -101,7 +115,7 @@ with imports_col:
         )
         input_state = st.session_state.inputs
 
-    options = ["Link", "Stream"]
+    options = ["Link", "Stream", "Table"]
     selection = st.segmented_control(
         "Data Source",
         options,
@@ -144,98 +158,90 @@ with imports_col:
                 save_input()
 
     elif "Stream" in selection:
-        col1, col2, col3, col4 = st.columns(4, vertical_alignment="bottom")
-        data_formats = ["JSON"]
-        stream_from_options = ["kafka"]
-        with col1:
-            st.selectbox(
-                "Stream from",
-                options=stream_from_options,
-                key="stream_from",
-                index=stream_from_options.index(
-                    input_state[input_name]
-                    .get("Stream", {})
-                    .get("stream_from", "kafka")
-                ),
-                disabled=True,
-                label_visibility="collapsed",
-                help="Select the stream source.",
-            )
-        with col2:
-            stream_ = st.text_input(
-                "Server Specification",
-                key="server_spec",
-                value=input_state[input_name]
-                .get("Stream", {})
-                .get("server_spec", ""),
-            )
-        with col3:
-            st.text_input(
-                "Topic to subscribe",
-                key="topic_to_subscribe",
-                value=input_state[input_name]
-                .get("Stream", {})
-                .get("topic_to_subscribe", ""),
-            )
-        with col4:
-            st.selectbox(
-                "Stream format",
-                options=data_formats,
-                key="stream_format",
-                index=data_formats.index(
-                    input_state[input_name]
-                    .get("Stream", {})
-                    .get("stream_format", "JSON")
-                ),
-                disabled=True,
-                label_visibility="collapsed",
-                help="Select the stream format.",
-            )
-        if st.session_state.stream_format == "JSON":
+        streams = pipeline_utils.stream_specs(input_state.get(input_name, {}))
+        if input_selection == "Create input source":
+            st.caption("Add one stream at a time. An input source can hold several streams.")
+            col1, col2, col3, col4 = st.columns(4, vertical_alignment="bottom")
+            data_formats = ["JSON"]
+            stream_from_options = ["kafka"]
+            with col1:
+                st.selectbox(
+                    "Stream from",
+                    options=stream_from_options,
+                    key="stream_from",
+                    disabled=True,
+                    label_visibility="collapsed",
+                    help="Select the stream source.",
+                )
+            with col2:
+                st.text_input("Server Specification", key="server_spec", placeholder="rk-kafka:29093")
+            with col3:
+                st.text_input("Topic to subscribe", key="topic_to_subscribe", placeholder="live.weather")
+            with col4:
+                st.selectbox(
+                    "Stream format",
+                    options=data_formats,
+                    key="stream_format",
+                    disabled=True,
+                    label_visibility="collapsed",
+                    help="Select the stream format.",
+                )
             st.text_area(
                 "Sample JSON to Construct Schema",
                 key="schema_skeleton",
-                value=input_state[input_name]
-                .get("Stream", {})
-                .get(
-                    "schema_skeleton",
-                    '',
-                ),
-                placeholder='{"device_id": "string", "temperature": "float", "humidity": "float"}',
+                placeholder='{"source": "weather", "event_time": "...", "payload": {...}}',
+                help="One full sample message. Lists must hold at least one item, "
+                "or their fields can't be read.",
             )
-        st.text_input(
-            "Imported data name",
-            key="dataframe_name",
-            value=input_state[input_name]
-            .get("Stream", {})
-            .get("dataframe_name", "")
-        )
-        if input_selection == "Create input source" and st.button("Import"):
-
-            try:
-                value = {}
-                if input_selection == "Create input source":
-                    value["stream_from"] = st.session_state["stream_from"]
-                    value["server_spec"] = st.session_state["server_spec"]
-                    value["topic_to_subscribe"] = st.session_state[
-                        "topic_to_subscribe"
-                    ]
-                    value["dataframe_name"] = st.session_state["dataframe_name"]
-                    value["stream_format"] = st.session_state["stream_format"]
-                    value["schema_skeleton"] = st.session_state["schema_skeleton"]
-                    print(value, flush=True)
-                else:
-                    value = input_state[input_name]["Stream"]
-                if pipeline_utils.import_data(value, "Stream", from_ui=True):
-                    st.session_state.stream_data = value
-                    st.session_state.imported_data.append(
-                        [st.session_state.dataframe_name, selection]
-                    )
+            st.text_input("Imported data name", key="dataframe_name")
+            if st.button("Import stream"):
+                value = {
+                    "stream_from": st.session_state["stream_from"],
+                    "server_spec": st.session_state["server_spec"].strip(),
+                    "topic_to_subscribe": st.session_state["topic_to_subscribe"].strip(),
+                    "dataframe_name": st.session_state["dataframe_name"].strip(),
+                    "stream_format": st.session_state["stream_format"],
+                    "schema_skeleton": st.session_state["schema_skeleton"],
+                }
+                if not value["dataframe_name"] or not value["topic_to_subscribe"]:
+                    st.error("Topic and imported data name are required.")
+                elif pipeline_utils.import_data(value, "Stream", from_ui=True):
+                    add_to_input("Streams", value)
+                    st.session_state.imported_data.append([value["dataframe_name"], "Stream"])
                     save_input()
-                    # st.toast(f"Stream data '{st.session_state.dataframe_name}' imported successfully!", icon="✅")
+                    st.rerun()
+            streams = pipeline_utils.stream_specs(input_state.get(input_name, {}))
+        st.write("**Streams in this input source**")
+        show_items("Streams", streams, ["dataframe_name", "topic_to_subscribe", "server_spec"],
+                   removable=input_selection == "Create input source")
 
-            except Exception as e:
-                print(e, flush=True)
+    elif "Table" in selection:
+        tables = pipeline_utils.table_specs(input_state.get(input_name, {}))
+        if input_selection == "Create input source":
+            st.caption(
+                "A table in the project's PostgreSQL database, read once as a batch dataset. "
+                "The connection details come from the .env file."
+            )
+            col1, col2 = st.columns(2)
+            col1.text_input("Table name", key="table_name", placeholder="station_stop_lookup")
+            col2.text_input("Imported data name", key="table_dataframe_name", placeholder="station_lookup")
+            if st.button("Import table"):
+                value = {
+                    "table_name": st.session_state["table_name"].strip(),
+                    "dataframe_name": st.session_state["table_dataframe_name"].strip()
+                    or st.session_state["table_name"].strip(),
+                }
+                if not value["table_name"]:
+                    st.error("Table name is required.")
+                elif pipeline_utils.import_data(value, "Table", from_ui=True):
+                    add_to_input("Tables", value)
+                    st.session_state.imported_data.append([value["dataframe_name"], "Table"])
+                    save_input()
+                    st.rerun()
+            tables = pipeline_utils.table_specs(input_state.get(input_name, {}))
+        st.write("**Tables in this input source**")
+        show_items("Tables", tables, ["dataframe_name", "table_name"],
+                   removable=input_selection == "Create input source")
 
     if (
         input_selection != "Create input source"
@@ -277,20 +283,18 @@ with imports_col:
         print(
             "Link data imported successfully!", st.session_state.views, flush=True
         )
-        value = input_state[input_name]["Stream"]
-        try:
-            if pipeline_utils.import_data(value, "Stream", from_ui=True):
-                st.session_state.dataframe = value
-                st.session_state.imported_data.append(
-                    [value["dataframe_name"], "Stream"]
-                )
-            if value["dataframe_name"] not in st.session_state.part_of_stream:
-                st.session_state.part_of_stream.append(
-                    value["dataframe_name"]
-                )
-            print('Part of Stream:', st.session_state.part_of_stream, flush=True)
-        except Exception as e:
-            print(e, flush=True)
+        for value in pipeline_utils.stream_specs(input_state[input_name]):
+            try:
+                if pipeline_utils.import_data(value, "Stream", from_ui=True):
+                    st.session_state.imported_data.append([value["dataframe_name"], "Stream"])
+                if value["dataframe_name"] not in st.session_state.part_of_stream:
+                    st.session_state.part_of_stream.append(value["dataframe_name"])
+            except Exception as e:
+                print(e, flush=True)
+        print("Part of Stream:", st.session_state.part_of_stream, flush=True)
+        for value in pipeline_utils.table_specs(input_state[input_name]):
+            if pipeline_utils.import_data(value, "Table", from_ui=True):
+                st.session_state.imported_data.append([value["dataframe_name"], "Table"])
         save_input()
         if input_selection == "Load input source":
             st.toast(
@@ -329,14 +333,11 @@ with imports_col:
                     st.session_state.inputs[st.session_state.input_source_name] = (
                         input_state["temp_input"]
                     )
-                    if st.session_state.inputs[st.session_state.input_source_name][
-                        "Stream"
-                    ]:
-                        st.session_state.part_of_stream.append(
-                            st.session_state.inputs[
-                                st.session_state.input_source_name
-                            ]["Stream"]["dataframe_name"]
-                        )
+                    for stream in pipeline_utils.stream_specs(
+                        st.session_state.inputs[st.session_state.input_source_name]
+                    ):
+                        if stream["dataframe_name"] not in st.session_state.part_of_stream:
+                            st.session_state.part_of_stream.append(stream["dataframe_name"])
                     del st.session_state.temp_inputs["temp_input"]
                     input_sources.update_one(
                         {"_id": ObjectId(input_key)},

@@ -270,13 +270,6 @@ needs_postgres = pytest.mark.skipif("POSTGRES_DB" not in os.environ, reason="nee
 T_LOOKUP, T_PLATFORMS = "test_station_stop_lookup", "test_stop_platforms"
 
 
-@pytest.fixture(scope="module")
-def spark():
-    s = sl.spark_session()
-    yield s
-    s.stop()
-
-
 @pytest.fixture
 def store(spark):
     url = f"jdbc:postgresql://rk-postgres:5432/{os.environ['POSTGRES_DB']}"

@@ -6,6 +6,7 @@ from bson.objectid import ObjectId
 import time
 
 from pipeline_utils import PipelineUtils
+from expression_rule import ALLOWED_FUNCTIONS, ALWAYS_BLOCKED, ExpressionError, check_expression
 
 pipeline_utils = PipelineUtils(
     st.session_state.spark,
@@ -46,7 +47,7 @@ reverse_dtypes_map = {v: k for k, v in dtypes_map.items()}
 
 def update_data_source(rule, selected_dataset, index,  data_key=None, data_reference=None):
     """Update the data source for a specific rule and dataset."""
-    if data_reference is not None and data_reference.startswith("--Select a"):
+    if isinstance(data_reference, str) and data_reference.startswith("--Select a"):
         return
     
     if (
@@ -312,6 +313,7 @@ else:
                     "Fill",
                     "Explode",
                     "Flatten",
+                    "Expression",
                     "Save",
                     "",
                 ]
@@ -897,6 +899,23 @@ else:
                                 ),
                                 help="Select a column to explode.",
                             )
+                        st.checkbox(
+                            "Keep rows with empty lists",
+                            value=bool(
+                                rules[rule][selected_dataset][i].get("data_map", {}).get("keep_empty", False)
+                            ),
+                            key=f"explode_keep_empty_{i}",
+                            disabled=rule_selection == "Load rule",
+                            on_change=lambda i=i: update_data_source(
+                                rule,
+                                selected_dataset,
+                                i,
+                                data_reference=st.session_state[f"explode_keep_empty_{i}"],
+                                data_key="keep_empty",
+                            ),
+                            help="Keep a row, with an empty value, when the list is empty or missing. "
+                            "Without this, those rows are dropped.",
+                        )
                     case "Flatten":
                         st.session_state.cast = {}
                         rules[rule][selected_dataset][i]["operation"] = "Flatten"
@@ -946,6 +965,65 @@ else:
                                 help="Select a column to flatten.",
                             )
 
+                    case "Expression":
+                        st.session_state.cast = {}
+                        rules[rule][selected_dataset][i]["operation"] = "Expression"
+                        data_map = rules[rule][selected_dataset][i].get("data_map", {})
+                        st.text_input(
+                            "New Column Name",
+                            key=f"expression_column_name_{i}",
+                            value=data_map.get("new_column_name", ""),
+                            disabled=rule_selection == "Load rule",
+                            on_change=lambda i=i: update_data_source(
+                                rule,
+                                selected_dataset,
+                                i,
+                                data_reference=st.session_state[f"expression_column_name_{i}"],
+                                data_key="new_column_name",
+                            ),
+                            help="The column to set. An existing column is replaced.",
+                        )
+                        st.text_area(
+                            "Spark SQL expression",
+                            key=f"expression_text_{i}",
+                            value=data_map.get("expression", ""),
+                            # Not a pixel height: Streamlit gives fixed-height widgets overflow:auto,
+                            # which lets the 462 px process list squeeze this box to 0 px.
+                            height="content",
+                            disabled=rule_selection == "Load rule",
+                            on_change=lambda i=i: update_data_source(
+                                rule,
+                                selected_dataset,
+                                i,
+                                data_reference=st.session_state[f"expression_text_{i}"],
+                                data_key="expression",
+                            ),
+                            placeholder="coalesce(arrival_time, departure_time)",
+                            help="One row level expression. Only functions on the allowed list can be used.",
+                        )
+                        if st.button("Check expression", key=f"expression_check_{i}"):
+                            text = st.session_state.get(f"expression_text_{i}", "")
+                            name = st.session_state.get(f"expression_column_name_{i}", "").strip() or "_expression"
+                            df = st.session_state.temp_datasets[selected_dataset]
+                            try:
+                                used = check_expression(st.session_state.spark, df, text)
+                                st.success(
+                                    "Allowed. Functions used: " + (", ".join(used) if used else "none")
+                                )
+                                preview = df.withColumn(name, expr(text)).select(name).limit(10)
+                                for c, dtype in preview.dtypes:
+                                    if dtype.startswith(("struct", "array", "map")):
+                                        preview = preview.withColumn(c, expr(f"to_json({c})"))
+                                st.dataframe(preview.toPandas(), use_container_width=True)
+                            except ExpressionError as e:
+                                st.error(f"Refused: {e}")
+                        with st.expander("Allowed functions"):
+                            st.write(", ".join(sorted(ALLOWED_FUNCTIONS)))
+                            st.caption(
+                                "Always blocked: " + ", ".join(sorted(ALWAYS_BLOCKED))
+                                + ". Functions that read the current time are not allowed, "
+                                "so a replay gives the same result."
+                            )
                     case "Save":
                         st.session_state.cast = {}
                         rules[rule][selected_dataset][i]["operation"] = "Save"

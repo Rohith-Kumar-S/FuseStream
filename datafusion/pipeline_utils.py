@@ -10,7 +10,7 @@ import time
 from pyspark.sql import types
 import pyspark.sql.functions as F
 
-import os
+from expression_rule import ExpressionError, apply_expression
 
 
 class PipelineUtils:
@@ -160,6 +160,32 @@ class PipelineUtils:
             self.temp_datasets_state[dataset_name].cache()
             self.temp_datasets_state[dataset_name].createOrReplaceTempView(view_name)
 
+    @staticmethod
+    def stream_specs(input_source):
+        """The streams of an input source. New inputs keep a list under "Streams";
+        older ones saved one stream as a dict under "Stream"."""
+        if not input_source:
+            return []
+        streams = input_source.get("Streams")
+        if streams:
+            return [s for s in streams if s]
+        single = input_source.get("Stream") or {}
+        return [single] if single.get("dataframe_name") and single.get("topic_to_subscribe") else []
+
+    @staticmethod
+    def table_specs(input_source):
+        """The database tables of an input source, under "Tables"."""
+        return [t for t in (input_source or {}).get("Tables", []) if t]
+
+    @staticmethod
+    def project_jdbc():
+        """URL and credentials of the project's PostgreSQL database, from .env."""
+        return (
+            f"jdbc:postgresql://rk-postgres:5432/{os.environ['POSTGRES_DB']}",
+            os.environ["POSTGRES_USER"],
+            os.environ["POSTGRES_PASSWORD"],
+        )
+
     def import_data(self, value, import_type, from_ui=True):
         """
         Import data from various sources.
@@ -237,7 +263,35 @@ class PipelineUtils:
                     print(f"Error importing stream data: {e}", flush=True)
                     if from_ui:
                         st.error(f"Error importing stream data: {e}")
+                        return False
+                    raise
+        elif import_type == "Table":
+            # A table in the project's PostgreSQL database, read as a batch dataset.
+            # Credentials come from .env and are never stored with the input source.
+            table_name = (value.get("table_name") or "").strip()
+            dataframe_name = (value.get("dataframe_name") or "").strip() or table_name
+            try:
+                if not table_name:
+                    raise ValueError("table name is empty")
+                url, user, password = self.project_jdbc()
+                data = (
+                    self.spark_session_state.read.format("jdbc")
+                    .option("driver", "org.postgresql.Driver")
+                    .option("url", url)
+                    .option("dbtable", table_name)
+                    .option("user", user)
+                    .option("password", password)
+                    .load()
+                )
+                self.update_data_state_variables(dataframe_name, data, from_ui)
+                dataframe_names.append(dataframe_name)
+                print(f"Table {table_name} imported as {dataframe_name}", flush=True)
+            except Exception as e:
+                print(f"Error importing table {table_name}: {e}", flush=True)
+                if from_ui:
+                    st.error(f"Error importing table {table_name}: {e}")
                     return False
+                raise
         return True, dataframe_names
 
     def reset_views(self, dataset_name):
@@ -596,7 +650,9 @@ class PipelineUtils:
                         )
                         try:
                             df = self.temp_datasets_state[dataset_name]
-                            df = df.withColumn(column_name, F.explode(data_source))
+                            # explode_outer keeps rows whose list is empty or null (one row, null value)
+                            explode = F.explode_outer if data_map.get("keep_empty") else F.explode
+                            df = df.withColumn(column_name, explode(data_source))
                             self.temp_datasets_state[dataset_name] = df
                             if from_ui:
                                 view_name = self.views_state[dataset_name]["view_name"]
@@ -633,6 +689,26 @@ class PipelineUtils:
                                 st.error(f"Error flattening column {column_name}: {e}")
                             else:
                                 print(f"Error flattening column {column_name}: {e}", flush=True)
+                    case "Expression":
+                        column_name = data_map.get("new_column_name", "")
+                        expression = data_map.get("expression", "")
+                        try:
+                            self.temp_datasets_state[dataset_name] = apply_expression(
+                                self.spark_session_state,
+                                self.temp_datasets_state[dataset_name],
+                                column_name,
+                                expression,
+                            )
+                            if from_ui:
+                                view_name = self.views_state[dataset_name]["view_name"]
+                                self.temp_datasets_state[dataset_name].createOrReplaceTempView(view_name)
+                                st.toast("Expression applied successfully!", icon="✅")
+                                time.sleep(0.3)
+                        except ExpressionError as e:
+                            print(f"Expression for column {column_name} refused: {e}", flush=True)
+                            if from_ui:
+                                st.error(f"Expression for column {column_name} refused: {e}")
+                            return False
                     case "Save":
                         new_dataframe_name = data_map.get("save_as", "")
                         if new_dataframe_name not in self.temp_datasets_state:

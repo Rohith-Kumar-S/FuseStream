@@ -63,10 +63,13 @@ class Pipeline:
         for i, layer in enumerate(pipeline):
             if layer["layer_type"] == "Source":
                 print(f"Executing Source layer", flush=True)
-                if layer["layer_selection"]["Link"]:
-                    pipeline_utils.import_data(layer["layer_selection"]["Link"]["source_links"], "Link", from_ui=False)
-                if layer["layer_selection"]["Stream"]:
-                    pipeline_utils.import_data(layer["layer_selection"]["Stream"], "Stream", from_ui=False)
+                source = layer["layer_selection"]
+                if (source.get("Link") or {}).get("source_links"):
+                    pipeline_utils.import_data(source["Link"]["source_links"], "Link", from_ui=False)
+                for stream in PipelineUtils.stream_specs(source):
+                    pipeline_utils.import_data(stream, "Stream", from_ui=False)
+                for table in PipelineUtils.table_specs(source):
+                    pipeline_utils.import_data(table, "Table", from_ui=False)
                 print(f"Source layer executed successfully with datasets", flush=True)
             elif layer["layer_type"] == "Processor":
                 print(f"Executing Processor layer", flush=True)
@@ -74,8 +77,8 @@ class Pipeline:
                 if success:
                     print(f"Processor layer executed successfully with datasets", flush=True)
                 else:
-                    print(f"Processor layer execution failed. Please check the rules.", flush=True)
-                    break
+                    # Raise so the executor shows the failure instead of a finished pipeline
+                    raise ValueError("Processor layer failed. Please check the rules.")
                 
             elif layer["layer_type"] == "Fusion":
                 print(f"Executing Fusion layer", flush=True)
