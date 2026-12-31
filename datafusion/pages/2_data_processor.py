@@ -5,7 +5,7 @@ from pyspark.sql.functions import to_date, col, explode, expr
 from bson.objectid import ObjectId
 import time
 
-from pipeline_utils import PipelineUtils
+from pipeline_utils import PipelineUtils, RuleStepError
 from expression_rule import ALLOWED_FUNCTIONS, ALWAYS_BLOCKED, ExpressionError, check_expression
 
 pipeline_utils = PipelineUtils(
@@ -999,13 +999,25 @@ else:
                                 data_key="expression",
                             ),
                             placeholder="coalesce(arrival_time, departure_time)",
-                            help="One row level expression. Only functions on the allowed list can be used.",
+                            help="One row level expression. Only functions on the allowed list can be used. "
+                            "Check expression applies the processes above this one first.",
                         )
                         if st.button("Check expression", key=f"expression_check_{i}"):
                             text = st.session_state.get(f"expression_text_{i}", "")
                             name = st.session_state.get(f"expression_column_name_{i}", "").strip() or "_expression"
-                            df = st.session_state.temp_datasets[selected_dataset]
                             try:
+                                # the processes above this one, applied to a copy (no Test Rule needed)
+                                df = pipeline_utils.apply_processes(
+                                    selected_dataset, rules[rule][selected_dataset][:i]
+                                )
+                            except RuleStepError as e:
+                                df = None
+                                st.error(
+                                    f"Process {e.number} ({e.operation}) above this one failed: {e.reason}"
+                                )
+                            try:
+                                if df is None:
+                                    raise ExpressionError("fix the process above first")
                                 used = check_expression(st.session_state.spark, df, text)
                                 st.success(
                                     "Allowed. Functions used: " + (", ".join(used) if used else "none")
@@ -1016,7 +1028,8 @@ else:
                                         preview = preview.withColumn(c, expr(f"to_json({c})"))
                                 st.dataframe(preview.toPandas(), use_container_width=True)
                             except ExpressionError as e:
-                                st.error(f"Refused: {e}")
+                                if df is not None:
+                                    st.error(f"Refused: {e}")
                         with st.expander("Allowed functions"):
                             st.write(", ".join(sorted(ALLOWED_FUNCTIONS)))
                             st.caption(

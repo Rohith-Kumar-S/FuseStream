@@ -153,3 +153,52 @@ def test_missing_table_raises_in_a_pipeline(spark):
         u.import_data({"table_name": "no_such_table_here", "dataframe_name": "x"}, "Table", from_ui=False)
     with pytest.raises(Exception):
         u.import_data({"table_name": " ", "dataframe_name": "x"}, "Table", from_ui=False)
+
+
+# ---------- apply_processes (used by Check expression) ----------
+
+from pipeline_utils import RuleStepError  # noqa: E402
+
+NESTED = "payload struct<properties: struct<textDescription: string, temp: struct<value: double>>>"
+
+
+@pytest.fixture(scope="module")
+def nested(spark):
+    return spark.createDataFrame([((("Light Rain", (2.0,)),),), ((("Cloudy", (1.0,)),),)], NESTED)
+
+
+def flatten(new, src):
+    return {"operation": "Flatten", "data_map": {"new_column_name": new, "data_reference": src}}
+
+
+def test_apply_processes_chains_steps_on_a_copy(spark, nested):
+    u = utils_with(spark, "weather", nested)
+    steps = [flatten("textDescription", "payload.properties.textDescription"),
+             flatten("temp_c", "payload.properties.temp.value"),
+             {"operation": "Expression", "data_map": {"new_column_name": "warm", "expression": "temp_c > 1.5"}}]
+    out = u.apply_processes("weather", steps)
+    assert [(r.textDescription, r.temp_c, r.warm) for r in out.collect()] == [("Light Rain", 2.0, True), ("Cloudy", 1.0, False)]
+    assert u.temp_datasets_state["weather"].columns == ["payload"]   # nothing applied to the page's state
+    assert u.datasets_state["weather"].columns == ["payload"]
+
+
+@pytest.mark.parametrize(
+    "steps, number, operation, reason",
+    [
+        ([flatten("t", "payload.properties.nope")], 1, "Flatten", "nope"),
+        ([flatten("t", "payload.properties.textDescription"), {"operation": "Flatten", "data_map": {}}],
+         2, "Flatten", "its settings are empty"),
+        ([{"operation": "Expression", "data_map": {"new_column_name": "x", "expression": "rand()"}}],
+         1, "Expression", "not on the allowed list"),
+        ([{"operation": "Cast", "data_map": {"column_to_cast": "nope", "cast_type": "double"}}], 1, "Cast", "nope"),
+        ([flatten("t", "payload.properties.textDescription"),
+          {"operation": "Filter", "data_map": {"source_reference": "nope", "operator": "==", "data_reference": "x"}}],
+         2, "Filter", "nope"),
+    ],
+)
+def test_apply_processes_names_the_failing_step(spark, nested, steps, number, operation, reason):
+    u = utils_with(spark, "weather", nested)
+    with pytest.raises(RuleStepError) as e:
+        u.apply_processes("weather", steps)
+    assert (e.value.number, e.value.operation) == (number, operation)
+    assert reason in e.value.reason

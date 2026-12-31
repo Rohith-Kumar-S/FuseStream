@@ -100,7 +100,7 @@ def parse_functions(spark, text, allowed=ALLOWED_FUNCTIONS):
     try:
         tree = spark._jsparkSession.sessionState().sqlParser().parseExpression(text)
     except Exception as e:  # noqa: BLE001  (py4j wraps ParseException)
-        raise ExpressionError(f"not a valid Spark SQL expression: {_first_line(e)}") from None
+        raise ExpressionError(f"not a valid Spark SQL expression: {first_line(e)}") from None
     used = []
     for node in _walk(tree):
         kind = node.getClass().getSimpleName()
@@ -127,7 +127,7 @@ def check_expression(spark, df, text, allowed=ALLOWED_FUNCTIONS):
     try:
         plan = df.select(F.expr(text).alias("_expr"))._jdf.queryExecution().analyzed()
     except Exception as e:  # noqa: BLE001  (AnalysisException: unknown column, wrong types)
-        raise ExpressionError(f"does not work on this dataset: {_first_line(e)}") from None
+        raise ExpressionError(f"does not work on this dataset: {first_line(e)}") from None
     if plan.getClass().getSimpleName() != "Project":
         raise ExpressionError("only row level expressions are allowed")
     expr = plan.projectList().apply(0)
@@ -147,7 +147,7 @@ def apply_expression(spark, df, column, text, allowed=ALLOWED_FUNCTIONS):
     return df.withColumn(column.strip(), F.expr(text))
 
 
-def _first_line(e):
+def first_line(e):
     msg = str(e).strip()
     for line in msg.splitlines():
         line = line.strip()

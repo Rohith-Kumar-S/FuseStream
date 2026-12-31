@@ -100,3 +100,57 @@ def test_expression_rule_in_the_process_page(spark, mongo_db, weather):
         "process_query": "", "process_type": "SQL", "operation": "Expression",
         "data_map": {"new_column_name": "precipitation", "expression": precipitation},
     }]
+
+
+@pytest.fixture
+def nested_weather(spark):
+    schema = (
+        "event_time string, payload struct<properties: struct<textDescription: string, presentWeather: array<struct<"
+        "intensity: string, modifier: string, weather: string, rawString: string, inVicinity: boolean>>>>"
+    )
+    rows = [
+        ("2027-01-05T12:54:00Z", (("Light Rain", []),)),
+        ("2027-01-05T13:54:00Z", (("Light Snow", [("light", "showers", "snow", "-SHSN", False)]),)),
+        ("2027-01-05T14:54:00Z", (("Cloudy", []),)),
+    ]
+    df = spark.createDataFrame(rows, schema)
+    df.createOrReplaceTempView("view_weather")
+    return df
+
+
+def flatten_step(at, n, new, src):
+    next(b for b in at.button if b.label == "Add Process").click().run()
+    at.selectbox(key=f"operation_type_{n}").set_value("Flatten").run()
+    at.text_input(key=f"flatten_column_name_{n}").set_value(new).run()
+    at.text_input(key=f"flatten_column_{n}").set_value(src).run()
+
+
+@needs_mongo
+def test_check_applies_the_processes_above_without_test_rule(spark, mongo_db, nested_weather):
+    with open(os.path.join(APP, "expressions", "precipitation.sql"), encoding="utf-8") as f:
+        precipitation = f.read()
+    at = page(spark, mongo_db, nested_weather).run()
+    at.text_input(key="rule_1").set_value("weather_rules").run()
+    flatten_step(at, 0, "presentWeather", "payload.properties.presentWeather")
+    flatten_step(at, 1, "textDescription", "payload.properties.textDescription")
+    next(b for b in at.button if b.label == "Add Process").click().run()
+    at.selectbox(key="operation_type_2").set_value("Expression").run()
+    at.text_input(key="expression_column_name_2").set_value("precipitation").run()
+    at.text_area(key="expression_text_2").set_value(precipitation).run()
+
+    # Test Rule is never clicked
+    at.button(key="expression_check_2").click().run()
+    assert not at.exception
+    assert [e.value for e in at.error] == []
+    assert at.success[0].value.startswith("Allowed.")
+    assert list(at.dataframe[-1].value["precipitation"]) == ["rain", "snow", "none"]
+    # the page's own dataset is untouched
+    assert at.session_state["temp_datasets"]["weather"].columns == ["event_time", "payload"]
+
+    # a broken process above is named, with the reason
+    at.text_input(key="flatten_column_0").set_value("payload.properties.nope").run()
+    at.button(key="expression_check_2").click().run()
+    errors = [e.value for e in at.error]
+    assert len(errors) == 1
+    assert errors[0].startswith("Process 1 (Flatten) above this one failed:")
+    assert "nope" in errors[0]

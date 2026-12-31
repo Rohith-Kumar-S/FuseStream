@@ -10,7 +10,15 @@ import time
 from pyspark.sql import types
 import pyspark.sql.functions as F
 
-from expression_rule import ExpressionError, apply_expression
+from expression_rule import ExpressionError, apply_expression, first_line
+
+
+class RuleStepError(Exception):
+    """A process in a rule failed: which one (1-based), its operation, and why."""
+
+    def __init__(self, number, operation, reason):
+        super().__init__(f"process {number} ({operation}) failed: {reason}")
+        self.number, self.operation, self.reason = number, operation, reason
 
 
 class PipelineUtils:
@@ -448,9 +456,10 @@ class PipelineUtils:
                         )
                     )
 
-    def test_rule(self, rule, from_ui=True):
+    def test_rule(self, rule, from_ui=True, errors=None):
         """
         Test a set of rules against the current dataset state.
+        Errors that a process only reports are also appended to `errors`, if given.
         """
         for dataset_name, processes in rule.items():
             self.reset_views(dataset_name)
@@ -501,6 +510,8 @@ class PipelineUtils:
                                     )
                                     time.sleep(0.3)
                             except Exception as e:
+                                if errors is not None:
+                                    errors.append(first_line(e))
                                 if from_ui:
                                     st.error(
                                         f"Error casting column {column_to_cast} to {cast_type}: {e}"
@@ -666,6 +677,8 @@ class PipelineUtils:
                                 st.error(f"Error exploding column {column_name}: {e}")
                             else:
                                 print(f"Error exploding column {column_name}: {e}", flush=True)
+                            if errors is not None:
+                                errors.append(first_line(e))
                     case "Flatten":
                         column_name = data_map.get("new_column_name", "")
                         data_source = data_map.get("data_reference", "")
@@ -689,6 +702,8 @@ class PipelineUtils:
                                 st.error(f"Error flattening column {column_name}: {e}")
                             else:
                                 print(f"Error flattening column {column_name}: {e}", flush=True)
+                            if errors is not None:
+                                errors.append(first_line(e))
                     case "Expression":
                         column_name = data_map.get("new_column_name", "")
                         expression = data_map.get("expression", "")
@@ -706,6 +721,8 @@ class PipelineUtils:
                                 time.sleep(0.3)
                         except ExpressionError as e:
                             print(f"Expression for column {column_name} refused: {e}", flush=True)
+                            if errors is not None:
+                                errors.append(str(e))
                             if from_ui:
                                 st.error(f"Expression for column {column_name} refused: {e}")
                             return False
@@ -726,6 +743,35 @@ class PipelineUtils:
                                 st.toast("Save applied successfully!", icon="✅")
                                 time.sleep(0.3)
         return True
+
+    def apply_processes(self, dataset_name, processes):
+        """Run `processes` in order on a copy of the loaded dataset and return the result.
+        Nothing in this object's state changes. Raises RuleStepError for the first
+        process that fails, with its number (1-based), operation and reason."""
+        base = self.datasets_state[dataset_name]
+        work = PipelineUtils(
+            self.spark_session_state,
+            {dataset_name: base},
+            {},
+            {dataset_name: dict(self.views_state.get(dataset_name, {"view_name": f"view_{dataset_name}"}))},
+            {dataset_name: base},
+        )
+        for number, process in enumerate(processes, start=1):
+            operation = process.get("operation") or "Cast"
+            if not process.get("data_map"):
+                raise RuleStepError(number, operation, "its settings are empty")
+            # test_rule starts from datasets_state, so chain: each step starts from the last result
+            work.datasets_state[dataset_name] = work.temp_datasets_state[dataset_name]
+            errors = []
+            try:
+                ok = work.test_rule({dataset_name: [process]}, from_ui=False, errors=errors)
+            except Exception as e:
+                raise RuleStepError(number, operation, first_line(e)) from None
+            if errors:
+                raise RuleStepError(number, operation, errors[0])
+            if ok is False:
+                raise RuleStepError(number, operation, "it could not be applied")
+        return work.temp_datasets_state[dataset_name]
 
     def get_fusable_columns(self, datasets):
         """
