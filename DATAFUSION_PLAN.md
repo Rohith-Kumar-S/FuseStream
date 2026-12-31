@@ -187,7 +187,7 @@ Add this as a new fusion type next to the existing joins. The bike snapshot driv
     5. An upsert option on the JDBC target. It creates the table with explicit column types and the table key.
     6. A live or replay choice on the execute page, which switches between `live.*` and `replay.*` topics with separate checkpoints and state.
 19. Build in four parts and stop for approval after each: 5a the additions in item 18, 1 to 4. 5b the join logic with unit tests. 5c the streaming wiring, state tables, upsert target and UI. 5d the replay proof.
-20. The replay proof (5d) replays one window three times into a fresh `station_conditions_replay`: at max speed, at 30x, and at max speed with small micro-batches that split MBTA snapshots. All three tables must be identical, and must equal the table from a plain Python reference implementation of these rules, kept in the repo's tests. Measure batch time at 30x and show it keeps up with the replay. Run the proof on data already recorded, then repeat it on the Jan 5 weekday rush hour.
+20. The replay proof (5d) replays one window three times into a fresh `station_conditions_replay`: at max speed, at 10x (the recording speed), and at max speed with small micro-batches that split MBTA snapshots. All three tables must be identical, and must equal the table from a plain Python reference implementation of these rules, kept in the repo's tests. Measure batch time at 10x and show it keeps up with the replay. Run the proof on data already recorded, then repeat it on the Jan 5 weekday rush hour.
 21. Before every upsert (state tables and output), remove duplicate keys within the batch. PostgreSQL rejects an upsert that touches the same row twice in one statement. Part 5c adds a test with the same message twice in one batch.
 
 ### Step 6. Dashboard page
@@ -197,7 +197,7 @@ Add one Streamlit page showing the latest `station_conditions` rows, sorted by f
 ### Phase 1 is done when
 
 1. All three live feeds run together and fill `station_conditions`.
-2. A replayed rush hour produces the same table each time it runs, at max speed, at 30x and with small micro-batches, and it equals the reference implementation's table.
+2. A replayed rush hour produces the same table each time it runs, at max speed, at 10x and with small micro-batches, and it equals the reference implementation's table.
 3. Unit tests on small hand made data cover matching, missing, late and future records in the window join.
 4. The batch pipeline from Step 0 still works.
 
