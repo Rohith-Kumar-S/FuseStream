@@ -14,8 +14,9 @@ import pyspark.sql.functions as F
 from expression_rule import ExpressionError, apply_expression, first_line
 
 # Live mode starts fresh from recent data instead of the earliest offset (seconds back,
-# by Kafka record time). Weather looks further back: an observation can be 2 hours old.
-LIVE_LOOKBACK_S = {"live.weather": 2 * 3600}
+# by Kafka record time). MBTA starts 5 minutes before bikes, so the first bike snapshot
+# has an MBTA snapshot to match. Weather looks further back: an observation can be 2 hours old.
+LIVE_LOOKBACK_S = {"live.mbta": 15 * 60, "live.weather": 2 * 3600}
 DEFAULT_LIVE_LOOKBACK_S = 10 * 60
 
 

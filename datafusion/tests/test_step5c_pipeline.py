@@ -127,7 +127,7 @@ def test_live_start_reads_recent_data_only():
     opts = PipelineUtils.stream_start_options
     assert opts("live", "live.bikes", now) == {"startingTimestamp": str((now - 600) * 1000),
                                                "startingOffsetsByTimestampStrategy": "latest"}
-    assert opts("live", "live.mbta", now)["startingTimestamp"] == str((now - 600) * 1000)
+    assert opts("live", "live.mbta", now)["startingTimestamp"] == str((now - 900) * 1000)   # before the bikes
     assert opts("live", "live.weather", now)["startingTimestamp"] == str((now - 7200) * 1000)
     assert opts("replay", "replay.bikes", now) == {"startingOffsets": "earliest"}
     assert opts("live", "sales_topic", now) == {"startingOffsets": "earliest"}   # Step 0 streams unchanged

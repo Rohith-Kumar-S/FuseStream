@@ -20,6 +20,6 @@ Decisions not in the plan:
 - In replay mode every JDBC target writes to `<table>_replay`, not only the time window one.
 - A replay pipeline waits for a run in MongoDB `replay_runs` (started after Execute, or running and under 2 h old).
 - Keep the MongoDB `check_*` objects (`check_mobility`, `check_rules`, `check_fusion`, `check_target`, `check_pipe`): a working copy of the full pipeline.
-- Live mode starts fresh on every Execute: live.bikes and live.mbta from the last 10 minutes, live.weather from the last 2 hours (Kafka record time). It clears the live checkpoints and join state first and keeps the rows in `station_conditions`. Other topics still start at the earliest offset. The first snapshot of a live run has empty waits (no earlier MBTA snapshot was read).
+- Live mode starts fresh on every Execute: live.bikes from the last 10 minutes, live.mbta from the last 15 (so the first bike snapshot has an MBTA snapshot to match), live.weather from the last 2 hours (Kafka record time). It clears the live checkpoints and join state first and keeps the rows in `station_conditions`. Other topics still start at the earliest offset.
 - Dashboard: weather is in the summary line, not table columns. Direction names come from the `stop_directions` table that the Step 4 lookup job writes. Open pages from the app start page; a direct page URL skips `app.py`.
 - After code changes, restart the app (`docker compose restart datafusion-app`); Streamlit doesn't reload across the Windows bind mount.
