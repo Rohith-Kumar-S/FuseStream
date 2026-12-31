@@ -21,6 +21,8 @@ def spark():
         .config("spark.sql.ansi.enabled", False)
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.shuffle.partitions", 4)
+        .config("spark.default.parallelism", 4)
+        .config("spark.ui.showConsoleProgress", False)
         .config("spark.ui.enabled", False)
         .getOrCreate()
     )
