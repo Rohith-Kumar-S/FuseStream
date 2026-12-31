@@ -150,7 +150,7 @@ The script reads the raw files and publishes them to Kafka in `event_time` order
 
 A batch job matches each bike station to its nearest rapid transit stop by straight line distance.
 
-1. Leave the stop empty if none is within 500 m. Make that distance configurable.
+1. Leave the stop empty if none is within 800 m. Make that distance configurable.
 2. MBTA predictions may use platform IDs, so map each platform to its parent station.
 
 ### Step 5. Time window join
@@ -297,6 +297,7 @@ Known limits to include:
 
 1. At stops shared by several lines, the wait is the soonest train in that direction across all lines.
 2. Weather observations arrive up to about 25 minutes late, so live rows may use the previous observation.
+3. Bike stations are matched to train stops by straight line distance (800 m by default), so the real walk can be longer, for example around a river or a highway.
 
 ---
 
@@ -320,3 +321,4 @@ These are possible later and should not be built now.
 4. Spark 4.1.4, using the official `spark:4.1.4-scala2.13-java17-python3-ubuntu` image. ANSI mode is off for now.
 5. Train wait replaces train delay. In Step 1, 166 of 174 subway trip IDs matched the schedule, but predicted times often didn't (Green-E: 30–40% off by more than 10 minutes). So `next_train_min_0` and `next_train_min_1` come from live predictions only.
 6. `precipitation` (`none`, `rain`, `snow`, `mixed`) replaces `is_raining`.
+7. The station lookup default is 800 m, not 500 m. In the Step 4 samples, 373 of 586 installed stations had a rapid transit stop within 800 m, against 267 within 500 m.

@@ -14,8 +14,11 @@ services:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
+      STATIC_ROOT: /data/static
+      USER_AGENT: datafusion-course-project
     volumes:
       - ./datafusion:/app
+      - ./data/static:/data/static
     depends_on:
       - rk-kafka
       - rk-mongo

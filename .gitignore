@@ -9,6 +9,8 @@ __pycache__/
 # the data as a stand-alone dataset, and the MBTA GTFS zip is 25 MB.
 data/raw/
 samples/
+# Step 4 lookup inputs (Bluebikes station files, MBTA GTFS zip): same reasons
+data/static/
 
 # Spark runtime output
 checkpoint_dir/
