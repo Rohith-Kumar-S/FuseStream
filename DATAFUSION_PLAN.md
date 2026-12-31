@@ -313,6 +313,17 @@ Known limits to include:
 3. Bike stations are matched to train stops by straight line distance (800 m by default), so the real walk can be longer, for example around a river or a highway.
 4. `temp_c` and `precipitation` can come from different weather observations, because each uses the latest observation that has a value for it. NWS sometimes publishes an observation without a temperature.
 
+Measured results to include (Step 5c, Dec 31 data, 60 minutes from 07:30 to 08:30 Boston time, 576 stations, one machine):
+
+| Replay speed | Bike snapshot arrives every | Time per batch | Bike snapshots per batch | Drain after the replay ends |
+|---|---|---|---|---|
+| 10x | 6 s | median 5.4 s (3.0 to 8.4 s) | 1 | 3.1 s |
+| 30x | 2 s | 5.2 to 6.0 s after warm-up | 3 | 5.8 s |
+
+1. Most of the time is fixed overhead per batch: about 3.5 s of join time even for one bike snapshot, and about 2 s for a batch with no bike rows. Larger batches add little, so 30x keeps up only by grouping about 3 snapshots per batch.
+2. Time per batch stayed flat while the pending state grew from about 1,700 to 20,736 rows.
+3. The video is recorded at 10x, where each snapshot is written about 5 to 6 s after it arrives, before the next one.
+
 ---
 
 ## Not in this plan
@@ -339,3 +350,4 @@ These are possible later and should not be built now.
 8. The window join uses `foreachBatch` with its state in PostgreSQL. Spark 4.1 streaming joins return every row in a time range, can't pick the newest full snapshot, and may drop data beyond the watermark depending on batch boundaries, so they can't give the same table at every replay speed. Rows are revised when late records arrive (Step 5, item 15).
 9. The expression rule replaces `trim`, `regex_extract`, `split_take` and `parse_date`. Step 10 only adds `dedupe`.
 10. Weather is matched per column: `temp_c` and `precipitation` each use the latest observation within 2 hours that has a value for that column. In the Step 5c replay, the latest observation before 08:00 on Dec 31 had no temperature.
+11. The replay is recorded at 10x. 30x keeps up only by grouping about 3 bike snapshots per batch. No further speed work and no PostgreSQL rewrite of the join.

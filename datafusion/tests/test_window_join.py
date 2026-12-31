@@ -4,6 +4,7 @@ Small hand made data. Times are naive UTC datetimes (the session and the
 container run in UTC).
 """
 
+import calendar
 from datetime import datetime, timedelta
 
 import pytest
@@ -36,6 +37,10 @@ DAY = datetime(2027, 1, 5)
 def at(hms):
     h, m, s = (int(x) for x in hms.split(":"))
     return DAY.replace(hour=h, minute=m, second=s)
+
+
+def epoch(hms):
+    return calendar.timegm(at(hms).timetuple())
 
 
 def bike(t, sid="s-kendall", stop="place-knncl", bikes=2, name=None):
@@ -295,13 +300,11 @@ def test_duplicate_messages_do_not_change_snapshot_counts(spark):
     dup = train("07:59:30", "a", 3, direction=0, arrival="08:03:00")
     trains = [dup, dup, dup, no_stop_trip("07:59:30", "b", 3)] + full_snapshot("08:00:30", [], prefix="N")
     res = step(spark, JoinState(), mk(spark, [bike("08:00:00")], trains), CFG)
-    snaps = {r["snapshot_time"]: r for r in res.state.snapshots.collect()}
-    assert (snaps[at("07:59:30")]["trips_seen"], snaps[at("07:59:30")]["is_full"]) == (2, False)
+    assert res.state.snapshots()[epoch("07:59:30")] == (3, 2, False)     # size, trips seen, full
     assert rows_of(res)[("s-kendall", at("08:00:00"))]["next_train_min_0"] is None
     # the same duplicates again in a later batch still count once
     res2 = step(spark, res.state, mk(spark, trains=[dup, dup]), CFG)
-    snaps = {r["snapshot_time"]: r for r in res2.state.snapshots.collect()}
-    assert snaps[at("07:59:30")]["trips_seen"] == 2
+    assert res2.state.snapshots()[epoch("07:59:30")] == (3, 2, False)
 
 
 def test_trips_without_stops_count_toward_the_snapshot(spark):
@@ -310,7 +313,7 @@ def test_trips_without_stops_count_toward_the_snapshot(spark):
               no_stop_trip("07:59:30", "c", 3, status="CANCELED")] + full_snapshot("08:00:30", [], prefix="N")
     res = step(spark, JoinState(), mk(spark, [bike("08:00:00")], trains), CFG)
     assert rows_of(res)[("s-kendall", at("08:00:00"))]["next_train_min_0"] == 3.0
-    trips = {r["trip_id"] for r in res.state.trips.filter("snapshot_time = '2027-01-05 07:59:30'").collect()}
+    trips = set(res.state.trips[epoch("07:59:30")]["trips"])
     preds = {r["trip_id"] for r in res.state.predictions.filter("snapshot_time = '2027-01-05 07:59:30'").collect()}
     assert trips == {"a", "b", "c"} and preds == {"a"}
 
