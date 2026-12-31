@@ -147,14 +147,15 @@ class PostgresJoinStore:
     def staging(self, table):
         return f"{table}_stg_{self.state_set}"
 
-    def clear(self):
-        """For a replay run: forget this state set and empty its output table."""
+    def clear(self, keep_output=False):
+        """Forget this state set. A replay run also empties its output table; a live
+        run keeps the rows already written (keep_output)."""
         conn = self.connect()
         try:
             existing = {r["tablename"] for r in self.query(conn, "SELECT tablename FROM pg_tables WHERE schemaname='public'")}
             stmts = [f"DELETE FROM {t} WHERE state_set = {self._q(self.state_set)}"
                      for t in list(self.tables.values()) + [META] if t in existing]
-            if self.output_table in existing:
+            if self.output_table in existing and not keep_output:
                 stmts.append(f"TRUNCATE {self.output_table}")
             self.execute(conn, stmts)
         finally:
@@ -394,11 +395,11 @@ class TimeWindowSink:
         self.weather_schema = T.StructType([T.StructField("w_time", T.TimestampType())]
                                            + [schemas["weather"][c] for c in cfg.weather_columns])
 
-    def prepare(self, clear=False):
+    def prepare(self, clear=False, keep_output=False):
         out = self.runner.output_schema(self.pending_schema, self.weather_schema)
         self.store.ensure_tables(self.pending_schema, self.weather_schema, out)
         if clear:
-            self.store.clear()
+            self.store.clear(keep_output=keep_output)
         self.runner.start(self.pending_schema, self.weather_schema)
 
     def parse(self, df, role):

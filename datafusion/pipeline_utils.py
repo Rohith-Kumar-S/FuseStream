@@ -13,6 +13,11 @@ import pyspark.sql.functions as F
 
 from expression_rule import ExpressionError, apply_expression, first_line
 
+# Live mode starts fresh from recent data instead of the earliest offset (seconds back,
+# by Kafka record time). Weather looks further back: an observation can be 2 hours old.
+LIVE_LOOKBACK_S = {"live.weather": 2 * 3600}
+DEFAULT_LIVE_LOOKBACK_S = 10 * 60
+
 
 class RuleStepError(Exception):
     """A process in a rule failed: which one (1-based), its operation, and why."""
@@ -62,6 +67,7 @@ class PipelineUtils:
         # set by the pipeline engine: live or replay, and the pipeline's name
         self.mode = "live"
         self.pipeline_name = "pipeline"
+        self.fresh_live = False   # a live.* stream was read from recent data: clear live checkpoints and state
         self.time_windows = {}   # fused dataset name -> {role: schema}
 
     def checkpoint_path(self, dataset):
@@ -75,6 +81,16 @@ class PipelineUtils:
     def state_set(self):
         """Window join state set: one per pipeline for live, one for replay."""
         return re.sub(r"[^A-Za-z0-9_]", "_", f"{self.pipeline_name}_{self.mode}").lower()
+
+    @staticmethod
+    def stream_start_options(mode, topic, now_s):
+        """Kafka start options for a pipeline stream. Live mode reads live.* topics from
+        the last few minutes (LIVE_LOOKBACK_S), or from the end if nothing is that recent.
+        Replay topics and other topics are read from the earliest offset."""
+        if mode == "live" and topic.startswith("live."):
+            start_ms = int((now_s - LIVE_LOOKBACK_S.get(topic, DEFAULT_LIVE_LOOKBACK_S)) * 1000)
+            return {"startingTimestamp": str(start_ms), "startingOffsetsByTimestampStrategy": "latest"}
+        return {"startingOffsets": "earliest"}
 
     @staticmethod
     def replay_topic(topic):
@@ -268,11 +284,17 @@ class PipelineUtils:
                             .load()
                         )
                     else:
+                        start = self.stream_start_options(self.mode, value["topic_to_subscribe"], time.time())
+                        if "startingTimestamp" in start:
+                            self.fresh_live = True
+                            print(f"Live stream {value['topic_to_subscribe']} from "
+                                  f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(int(start['startingTimestamp']) / 1000))}",
+                                  flush=True)
                         kafka_df = (
                             self.spark_session_state.readStream.format("kafka")
                             .option("kafka.bootstrap.servers", value["server_spec"])
                             .option("subscribe", value["topic_to_subscribe"])
-                            .option("startingOffsets", "earliest")
+                            .options(**start)
                             .load()
                         )
                     print("Stream data imported successfully", flush=True)
@@ -894,7 +916,7 @@ class PipelineUtils:
                         self.temp_datasets_state[dataset]
                         .writeStream.format("console")
                         .outputMode("append")
-                        .option("checkpointLocation", self.checkpoint_path(f"console_{dataset}"))
+                        .option("checkpointLocation", self.fresh_checkpoint(f"console_{dataset}"))
                     )
                 # try:
                 #     query.awaitTermination()
@@ -904,6 +926,14 @@ class PipelineUtils:
             for dataset in datasets:
                 queries.extend(self.export_jdbc(export_data, dataset))
         return paths, queries
+
+    def fresh_checkpoint(self, dataset):
+        """Checkpoint path of a streaming query. A replay run, and a live run that reads
+        from recent data, start without the old checkpoint (it would override the start)."""
+        path = self.checkpoint_path(dataset)
+        if self.mode == "replay" or self.fresh_live:
+            shutil.rmtree(path, ignore_errors=True)
+        return path
 
     def export_jdbc(self, export_data, dataset):
         """JDBC target for one dataset: append, upsert, or the time window join.
@@ -916,10 +946,8 @@ class PipelineUtils:
         # The project database, login from .env (never stored with the target)
         url, user, password = self.project_jdbc()
         table = self.target_table(export_data["jdbc_table_name"])
-        checkpoint = self.checkpoint_path(dataset)
         replay = self.mode == "replay"
-        if replay and df.isStreaming:
-            shutil.rmtree(checkpoint, ignore_errors=True)   # a replay run starts clean
+        checkpoint = self.fresh_checkpoint(dataset) if df.isStreaming else self.checkpoint_path(dataset)
 
         if dataset in self.time_windows:
             if not df.isStreaming:
@@ -932,7 +960,8 @@ class PipelineUtils:
                                  f"on the table key {', '.join(key)}")
             sink = TimeWindowSink(self.spark_session_state, self.time_windows[dataset], url, user, password,
                                   self.state_set(), table, cfg)
-            sink.prepare(clear=replay)
+            # replay: forget state and empty its table. Live from recent data: forget state, keep the rows.
+            sink.prepare(clear=replay or self.fresh_live, keep_output=not replay)
             print(f"Time window join {dataset} -> {table} (state set {self.state_set()})", flush=True)
             return [df.writeStream.foreachBatch(sink).option("checkpointLocation", checkpoint)]
 

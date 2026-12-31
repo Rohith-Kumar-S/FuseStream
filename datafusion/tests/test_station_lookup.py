@@ -52,6 +52,13 @@ def write_gtfs(path, feed_version="Test feed, version T"):
             "davis-busway,Davis Busway,42.3963,-71.1224,0,place-davis,3\n"
             "davis-entrance,Davis - Entrance,42.3963,-71.1224,2,place-davis,\n"
         ),
+        "directions.txt": (
+            "route_id,direction_id,direction,direction_destination\n"
+            "Red,0,South,Ashmont/Braintree\nRed,1,North,Alewife\n"
+            "Green-E,0,West,Heath Street\nGreen-E,1,East,Medford/Tufts\n"
+            "Mattapan,0,Outbound,Mattapan\nMattapan,1,Inbound,Ashmont\n"
+            "1,0,Outbound,Harvard\n"
+        ),
         "feed_info.txt": f'feed_publisher_name,feed_version\nMBTA,"{feed_version}"\n',
     }
     with zipfile.ZipFile(path, "w") as z:
@@ -98,8 +105,8 @@ class RecordingStore:
     def __init__(self):
         self.calls = []
 
-    def replace(self, lookup_rows, platform_rows):
-        self.calls.append((lookup_rows, platform_rows))
+    def replace(self, lookup_rows, platform_rows, direction_rows):
+        self.calls.append((lookup_rows, platform_rows, direction_rows))
 
 
 # ---------- distance and matching ----------
@@ -177,10 +184,50 @@ def test_stop_missing_from_stops_txt_fails(tmp_path):
         sl.load_gtfs(path)
 
 
+def test_directions_name_each_stop_direction(tmp_path):
+    path = write_gtfs(tmp_path / "g.zip")
+    platforms, _, _ = sl.load_gtfs(path)
+    directions = sl.load_directions(path)
+    assert ("1", 0) not in directions                                   # bus route left out
+    rows = {(r["stop_id"], r["direction_id"]): r for r in sl.stop_direction_rows(platforms, directions)}
+    assert rows[("place-alfcl", 1)]["label"] == "Alewife" and not rows[("place-alfcl", 1)]["shared"]
+    davis0 = rows[("place-davis", 0)]                                   # Red and Green-E share Davis
+    assert davis0["label"] == "Heath Street · Ashmont/Braintree" and davis0["shared"]
+    assert davis0["routes"] == "Green-E,Red"
+    assert rows[("place-matt", 0)]["label"] == "Mattapan"
+    assert len(rows) == 8                                               # 4 parent stops x 2 directions
+
+
+def test_green_trunk_label_names_line_and_way():
+    directions = {
+        ("Green-B", 0): ("West", "Boston College"), ("Green-C", 0): ("West", "Cleveland Circle"),
+        ("Green-D", 0): ("West", "Riverside"), ("Red", 0): ("South", "Ashmont/Braintree"),
+        ("Green-B", 1): ("East", "Government Center"), ("Green-C", 1): ("East", "Government Center"),
+        ("Mattapan", 1): ("Inbound", "Ashmont"),
+    }
+    assert sl.direction_label(["Green-B", "Green-C", "Green-D"], 0, directions) == "Green Line westbound"
+    assert sl.direction_label(["Green-B", "Green-C"], 0, directions) == "Boston College or Cleveland Circle"
+    assert sl.direction_label(["Green-B", "Green-C"], 1, directions) == "Government Center"   # same place once
+    assert (sl.direction_label(["Green-B", "Green-C", "Green-D", "Red"], 0, directions)
+            == "Green Line westbound · Ashmont/Braintree")
+    assert sl.direction_label(["Red"], 1, directions) is None
+
+
+def test_missing_directions_file_fails(tmp_path):
+    path = write_gtfs(tmp_path / "g.zip")
+    with zipfile.ZipFile(path) as z:
+        files = {n: z.read(n).decode() for n in z.namelist() if n != "directions.txt"}
+    with zipfile.ZipFile(path, "w") as z:
+        for n, t in files.items():
+            z.writestr(n, t)
+    with pytest.raises(sl.StationLookupError, match="directions"):
+        sl.load_directions(path)
+
+
 # ---------- build ----------
 
 def test_build_rows_and_summary(tmp_path, small_floors):
-    rows, platform_rows, summary = sl.build(write_folder(tmp_path / "in"), 800, BUILT_AT)
+    rows, platform_rows, direction_rows, summary = sl.build(write_folder(tmp_path / "in"), 800, BUILT_AT)
     by_id = {r["station_id"]: r for r in rows}
     assert set(by_id) == {"s-davis", "s-heath", "s-far"}                  # every station, installed or not
     assert by_id["s-davis"]["nearest_stop"] == "place-davis"
@@ -195,8 +242,9 @@ def test_build_rows_and_summary(tmp_path, small_floors):
     assert summary["installed"] == 2
     assert summary["installed_within"][300] == 1 and summary["installed_within"][500] == 2
     assert summary["matched"] == 2
+    assert summary["stop_directions"] == len(direction_rows) == 8
 
-    rows500, _, _ = sl.build(write_folder(tmp_path / "in"), 300, BUILT_AT)
+    rows500, _, _, _ = sl.build(write_folder(tmp_path / "in"), 300, BUILT_AT)
     assert {r["station_id"]: r["nearest_stop"] for r in rows500}["s-heath"] is None
 
 
@@ -267,19 +315,19 @@ def test_failed_download_leaves_no_partial_file(tmp_path):
 # ---------- PostgreSQL: the swap is all or nothing ----------
 
 needs_postgres = pytest.mark.skipif("POSTGRES_DB" not in os.environ, reason="needs the Compose Postgres")
-T_LOOKUP, T_PLATFORMS = "test_station_stop_lookup", "test_stop_platforms"
+T_LOOKUP, T_PLATFORMS, T_DIRECTIONS = "test_station_stop_lookup", "test_stop_platforms", "test_stop_directions"
 
 
 @pytest.fixture
 def store(spark):
     url = f"jdbc:postgresql://rk-postgres:5432/{os.environ['POSTGRES_DB']}"
     st = sl.LookupStore(spark, url, os.environ["POSTGRES_USER"], os.environ["POSTGRES_PASSWORD"],
-                        lookup_table=T_LOOKUP, platforms_table=T_PLATFORMS)
+                        lookup_table=T_LOOKUP, platforms_table=T_PLATFORMS, directions_table=T_DIRECTIONS)
     yield st
     conn = st.connect()
     try:
-        st._execute(conn, [f"DROP TABLE IF EXISTS {t}" for t in (T_LOOKUP, T_PLATFORMS,
-                                                                  st.staging(T_LOOKUP), st.staging(T_PLATFORMS))])
+        st._execute(conn, [f"DROP TABLE IF EXISTS {t}" for t in (T_LOOKUP, T_PLATFORMS, T_DIRECTIONS)]
+                    + [f"DROP TABLE IF EXISTS {st.staging(t)}" for t in (T_LOOKUP, T_PLATFORMS, T_DIRECTIONS)])
     finally:
         conn.close()
 
@@ -301,6 +349,7 @@ def snapshot(store):
     return (
         query(store, f"SELECT * FROM {T_LOOKUP} ORDER BY station_id"),
         query(store, f"SELECT * FROM {T_PLATFORMS} ORDER BY platform_stop_id"),
+        query(store, f"SELECT * FROM {T_DIRECTIONS} ORDER BY stop_id, direction_id"),
     )
 
 
@@ -310,15 +359,16 @@ def tables_like(store, pattern):
 
 @pytest.fixture
 def built(tmp_path, small_floors):
-    rows, platforms, _ = sl.build(write_folder(tmp_path / "in"), 800, BUILT_AT)
-    return rows, platforms
+    rows, platforms, directions, _ = sl.build(write_folder(tmp_path / "in"), 800, BUILT_AT)
+    return rows, platforms, directions
 
 
 @needs_postgres
 def test_replace_writes_explicit_types_in_utc(store, built):
     store.replace(*built)
-    lookup, platforms = snapshot(store)
-    assert len(lookup) == 3 and len(platforms) == 6
+    lookup, platforms, directions = snapshot(store)
+    assert len(lookup) == 3 and len(platforms) == 6 and len(directions) == 8
+    assert ("place-davis", "0", "Heath Street · Ashmont/Braintree", "Green-E,Red", "t") in directions
     davis = [r for r in lookup if r[0] == "s-davis"][0]
     assert davis[4] == "place-davis" and davis[9] == "2027-01-05 12:00:00+00"
     assert [r for r in lookup if r[0] == "s-far"][0][4:7] == (None, None, None)
@@ -331,10 +381,10 @@ def test_replace_writes_explicit_types_in_utc(store, built):
 @needs_postgres
 def test_replace_twice_replaces_rows(store, built, tmp_path):
     store.replace(*built)
-    rows, platforms = built
-    store.replace(rows[:1], platforms[:2])  # the second run must not trip over index names
-    lookup, plats = snapshot(store)
-    assert len(lookup) == 1 and len(plats) == 2
+    rows, platforms, directions = built
+    store.replace(rows[:1], platforms[:2], directions[:3])  # the second run must not trip over index names
+    lookup, plats, dirs = snapshot(store)
+    assert len(lookup) == 1 and len(plats) == 2 and len(dirs) == 3
     assert tables_like(store, "test_%staging") == []
 
 
@@ -353,7 +403,7 @@ def test_write_failure_keeps_existing_tables(store, built, monkeypatch):
 
     monkeypatch.setattr(store, "_write", write_then_fail)
     with pytest.raises(RuntimeError, match="simulated"):
-        store.replace(built[0][:1], built[1][:1])
+        store.replace(built[0][:1], built[1][:1], built[2][:1])
     assert snapshot(store) == before
     assert tables_like(store, "test_%staging") == []
 
@@ -366,7 +416,7 @@ def test_failure_inside_swap_rolls_back(store, built, monkeypatch):
     # fail after both live tables were dropped and the staging tables renamed
     monkeypatch.setattr(store, "swap_statements", lambda: real() + ["SELECT 1/0"])
     with pytest.raises(Exception, match="division by zero"):
-        store.replace(built[0][:1], built[1][:1])
+        store.replace(built[0][:1], built[1][:1], built[2][:1])
     assert snapshot(store) == before
     assert tables_like(store, "test_%staging") == []
 

@@ -2,6 +2,8 @@
 target, and the live / replay mode. Uses the project's PostgreSQL with throwaway
 table names and state sets, removed afterwards."""
 
+import os
+
 import pytest
 import pyspark.sql.functions as F
 
@@ -116,6 +118,53 @@ def test_time_window_sink_round_trip(spark):
         types = dict(query(spark, "SELECT column_name, data_type FROM information_schema.columns "
                                   f"WHERE table_name = '{out}'"))
         assert types["event_time"] == "timestamp with time zone"
+    finally:
+        drop(spark, [out, f"{out}_stg_{ss}"], [ss])
+
+
+def test_live_start_reads_recent_data_only():
+    now = 2_000_000_000
+    opts = PipelineUtils.stream_start_options
+    assert opts("live", "live.bikes", now) == {"startingTimestamp": str((now - 600) * 1000),
+                                               "startingOffsetsByTimestampStrategy": "latest"}
+    assert opts("live", "live.mbta", now)["startingTimestamp"] == str((now - 600) * 1000)
+    assert opts("live", "live.weather", now)["startingTimestamp"] == str((now - 7200) * 1000)
+    assert opts("replay", "replay.bikes", now) == {"startingOffsets": "earliest"}
+    assert opts("live", "sales_topic", now) == {"startingOffsets": "earliest"}   # Step 0 streams unchanged
+
+
+def test_fresh_live_run_clears_checkpoint(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    u = PipelineUtils()
+    u.pipeline_name, u.mode = "p", "live"
+    path = u.checkpoint_path("ds")
+    os.makedirs(os.path.join(path, "offsets"))
+    assert u.fresh_checkpoint("ds") == path and os.path.isdir(path)   # Step 0 style live stream keeps it
+    u.fresh_live = True
+    assert u.fresh_checkpoint("ds") == path and not os.path.exists(path)
+
+
+def test_live_restart_clears_state_but_keeps_rows(spark):
+    out, ss = "wj_live_keep_test", "test_live_keep"
+    drop(spark, [out, f"{out}_stg_{ss}"], [ss])
+    try:
+        union, schemas = tag_streams(static_roles(spark))
+        url, user, password = jdbc()
+        sink = TimeWindowSink(spark, schemas, url, user, password, ss, out)
+        sink.prepare(clear=True)
+        sink(union, 0)
+        state = lambda: sum(query(spark, f"SELECT count(*) FROM {t} WHERE state_set = '{ss}'")[0][0]
+                            for t, _ in TABLES.values())
+        assert state() > 0
+
+        restarted = TimeWindowSink(spark, schemas, url, user, password, ss, out)
+        restarted.prepare(clear=True, keep_output=True)        # what a fresh live run does
+        assert state() == 0
+        assert query(spark, f"SELECT count(*) FROM {META} WHERE state_set = '{ss}'")[0][0] == 0
+        assert query(spark, f"SELECT station_id FROM {out}") == [("s-kendall",)]   # rows kept
+
+        restarted.prepare(clear=True)                          # replay: the table is emptied
+        assert query(spark, f"SELECT count(*) FROM {out}")[0][0] == 0
     finally:
         drop(spark, [out, f"{out}_stg_{ss}"], [ss])
 

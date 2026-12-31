@@ -172,6 +172,7 @@ pages = {
         st.Page(
             os.path.join("pages", "6_pipeline_executor.py"), title="Execute Pipeline"
         ),
+        st.Page(os.path.join("pages", "7_station_dashboard.py"), title="Station Dashboard"),
     ]
 }
 

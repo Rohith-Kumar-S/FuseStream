@@ -12,7 +12,9 @@ Steps:
    platform maps to its parent station; distances use the parent station's coordinates.
 3. Each bike station gets the nearest parent station by straight line (haversine)
    distance, ties to the lower stop ID. Beyond --max-distance-m the stop is left empty.
-4. Both PostgreSQL tables are replaced together: rows go into staging tables first and
+4. Each parent stop gets a name per direction from directions.txt, such as "Alewife"
+   for Red direction 1 (table stop_directions). See direction_label for shared stops.
+5. All three PostgreSQL tables are replaced together: rows go into staging tables first and
    are swapped in by one transaction. If a download, the parsing, a check or the write
    fails, the existing tables stay exactly as they were.
 """
@@ -60,6 +62,8 @@ MIN_PARENT_STOPS = 50
 
 LOOKUP_TABLE = "station_stop_lookup"
 PLATFORMS_TABLE = "stop_platforms"
+DIRECTIONS_TABLE = "stop_directions"
+COMPASS = {"North", "South", "East", "West"}
 
 
 class StationLookupError(Exception):
@@ -184,6 +188,64 @@ def load_gtfs(zip_file, rapid_routes=RAPID_ROUTES):
     return platforms, parents, feed_version
 
 
+def load_directions(zip_file, rapid_routes=RAPID_ROUTES):
+    """directions.txt -> {(route_id, direction_id): (direction, direction_destination)}
+    for rapid transit routes, e.g. ("Red", 1): ("North", "Alewife")."""
+    with zipfile.ZipFile(zip_file) as z:
+        if "directions.txt" not in z.namelist():
+            raise StationLookupError("the GTFS feed has no directions.txt")
+        return {
+            (r["route_id"], int(r["direction_id"])): (r["direction"], r["direction_destination"])
+            for r in _csv(z, "directions.txt")
+            if r["route_id"] in rapid_routes
+        }
+
+
+def line_of(route):
+    """Green-B, Green-C, ... are branches of one Green Line."""
+    return "Green" if route.startswith("Green-") else route
+
+
+def direction_label(routes, direction_id, directions):
+    """Name of one direction at a stop served by `routes`.
+
+    One destination per line: "Alewife". A line with two destinations here joins them
+    with "or"; with more (Green Line trunk) it becomes "Green Line westbound". Several
+    lines at one stop are joined with " · ", e.g. "Ashmont/Braintree · Green Line westbound".
+    Returns None when no route has a name for this direction."""
+    by_line = defaultdict(list)
+    for route in sorted(routes):
+        entry = directions.get((route, direction_id))
+        if entry:
+            by_line[line_of(route)].append(entry)
+    parts = []
+    for line, entries in sorted(by_line.items()):
+        dests = sorted({dest for _, dest in entries})
+        if len(dests) <= 2:
+            parts.append(" or ".join(dests))
+        else:
+            way = entries[0][0]
+            parts.append(f"{line} Line {way.lower()}{'bound' if way in COMPASS else ''}")
+    return " · ".join(parts) or None
+
+
+def stop_direction_rows(platforms, directions):
+    """One row per parent stop and direction that has a name. `shared` is true when
+    several routes serve the stop in that direction (the wait is the soonest of them)."""
+    routes = defaultdict(set)
+    for parent, rts in platforms.values():
+        routes[parent].update(rts)
+    rows = []
+    for parent in sorted(routes):
+        for d in (0, 1):
+            named = sorted(r for r in routes[parent] if (r, d) in directions)
+            label = direction_label(named, d, directions)
+            if label:
+                rows.append({"stop_id": parent, "direction_id": d, "label": label,
+                             "routes": ",".join(named), "shared": len(named) > 1})
+    return rows
+
+
 # ---------- matching ----------
 
 def haversine_m(lat1, lon1, lat2, lon2):
@@ -227,7 +289,7 @@ def check_inputs(stations, parents):
 
 
 def build(folder, max_distance_m, built_at):
-    """Read one static folder and return (lookup_rows, platform_rows, summary).
+    """Read one static folder and return (lookup_rows, platform_rows, direction_rows, summary).
     Touches no database."""
     try:
         with open(os.path.join(folder, INFO_FILE), encoding="utf-8") as f:
@@ -235,6 +297,7 @@ def build(folder, max_distance_m, built_at):
         with open(os.path.join(folder, STATUS_FILE), encoding="utf-8") as f:
             status = load_status(json.load(f))
         platforms, parents, feed_version = load_gtfs(os.path.join(folder, GTFS_FILE))
+        directions = load_directions(os.path.join(folder, GTFS_FILE))
     except StationLookupError:
         raise
     except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as e:
@@ -249,6 +312,8 @@ def build(folder, max_distance_m, built_at):
         for pid, (parent, rts) in sorted(platforms.items())
     ]
 
+    direction_rows = stop_direction_rows(platforms, directions)
+
     installed = [sid for sid, (inst, _) in status.items() if inst == 1 and sid in nearest]
     summary = {
         "stations": len(rows),
@@ -259,9 +324,10 @@ def build(folder, max_distance_m, built_at):
         },
         "platforms": len(platform_rows),
         "parent_stops": len(parents),
+        "stop_directions": len(direction_rows),
         "gtfs_feed_version": feed_version,
     }
-    return rows, platform_rows, summary
+    return rows, platform_rows, direction_rows, summary
 
 
 # ---------- PostgreSQL ----------
@@ -289,14 +355,27 @@ def platforms_ddl(table):
 )"""
 
 
-class LookupStore:
-    """Replaces the lookup and platform tables together, or not at all."""
+def directions_ddl(table):
+    return f"""CREATE TABLE {table} (
+    stop_id      text NOT NULL,
+    direction_id integer NOT NULL,
+    label        text NOT NULL,
+    routes       text NOT NULL,
+    shared       boolean NOT NULL,
+    PRIMARY KEY (stop_id, direction_id)
+)"""
 
-    def __init__(self, spark, url, user, password, lookup_table=LOOKUP_TABLE, platforms_table=PLATFORMS_TABLE):
+
+class LookupStore:
+    """Replaces the lookup, platform and direction tables together, or not at all."""
+
+    def __init__(self, spark, url, user, password, lookup_table=LOOKUP_TABLE, platforms_table=PLATFORMS_TABLE,
+                 directions_table=DIRECTIONS_TABLE):
         self.spark = spark
         self.url, self.user, self.password = url, user, password
-        self.tables = {lookup_table: lookup_ddl, platforms_table: platforms_ddl}
+        self.tables = {lookup_table: lookup_ddl, platforms_table: platforms_ddl, directions_table: directions_ddl}
         self.lookup_table, self.platforms_table = lookup_table, platforms_table
+        self.directions_table = directions_table
 
     @staticmethod
     def staging(table):
@@ -350,9 +429,9 @@ class LookupStore:
             ]
         return out
 
-    def replace(self, lookup_rows, platform_rows):
-        from pyspark.sql.types import (DoubleType, IntegerType, StringType, StructField, StructType,
-                                       TimestampType)
+    def replace(self, lookup_rows, platform_rows, direction_rows):
+        from pyspark.sql.types import (BooleanType, DoubleType, IntegerType, StringType, StructField,
+                                       StructType, TimestampType)
 
         lookup_schema = StructType(
             [
@@ -375,7 +454,17 @@ class LookupStore:
                 StructField("routes", StringType(), True),
             ]
         )
-        expected = {self.lookup_table: len(lookup_rows), self.platforms_table: len(platform_rows)}
+        direction_schema = StructType(
+            [
+                StructField("stop_id", StringType(), False),
+                StructField("direction_id", IntegerType(), False),
+                StructField("label", StringType(), False),
+                StructField("routes", StringType(), False),
+                StructField("shared", BooleanType(), False),
+            ]
+        )
+        expected = {self.lookup_table: len(lookup_rows), self.platforms_table: len(platform_rows),
+                    self.directions_table: len(direction_rows)}
 
         conn = self.connect()
         try:
@@ -387,6 +476,7 @@ class LookupStore:
             # 2. load them; the live tables are not touched
             self._write(self.staging(self.lookup_table), lookup_rows, lookup_schema)
             self._write(self.staging(self.platforms_table), platform_rows, platform_schema)
+            self._write(self.staging(self.directions_table), direction_rows, direction_schema)
             # 3. check and swap in one transaction
             conn.setAutoCommit(False)
             try:
@@ -432,9 +522,9 @@ def run(max_distance_m, input_dir=None, static_root=STATIC_ROOT, store_factory=N
     or during the replace leaves the existing tables as they were."""
     now = now or datetime.now(timezone.utc)
     folder = input_dir or fetch_static(static_root, now.strftime("%Y-%m-%d"), fetch=fetch)
-    lookup_rows, platform_rows, summary = build(folder, max_distance_m, now)
+    lookup_rows, platform_rows, direction_rows, summary = build(folder, max_distance_m, now)
     store = store_factory()
-    store.replace(lookup_rows, platform_rows)
+    store.replace(lookup_rows, platform_rows, direction_rows)
     return summary
 
 
@@ -464,7 +554,8 @@ def main(argv=None):
     finally:
         if spark is not None:
             spark.stop()
-    log.info("station lookup replaced %s and %s: %s", LOOKUP_TABLE, PLATFORMS_TABLE, json.dumps(summary))
+    log.info("station lookup replaced %s, %s and %s: %s", LOOKUP_TABLE, PLATFORMS_TABLE, DIRECTIONS_TABLE,
+             json.dumps(summary))
     return 0
 
 
