@@ -160,7 +160,7 @@ Add this as a new fusion type next to the existing joins. The bike snapshot driv
 | Joined source | Match | Time rule |
 |---|---|---|
 | Trains | `nearest_stop` and `direction_id` | Newest full MBTA snapshot at or before the bike snapshot, no more than 5 minutes old |
-| Weather | All stations | Latest record from the 2 hours before the snapshot |
+| Weather | All stations | For `temp_c` and `precipitation` separately, the latest observation from the 2 hours before the snapshot that has a value for that column |
 
 1. Match records on `event_time`, never on arrival time. Arrival and departure times are only used to compute the wait.
 2. Leave train or weather columns empty when nothing matches.
@@ -311,6 +311,7 @@ Known limits to include:
 1. At stops shared by several lines, the wait is the soonest train in that direction across all lines.
 2. Weather observations arrive up to about 25 minutes late, so a live row may show the previous observation for up to about 25 minutes before it is corrected.
 3. Bike stations are matched to train stops by straight line distance (800 m by default), so the real walk can be longer, for example around a river or a highway.
+4. `temp_c` and `precipitation` can come from different weather observations, because each uses the latest observation that has a value for it. NWS sometimes publishes an observation without a temperature.
 
 ---
 
@@ -337,3 +338,4 @@ These are possible later and should not be built now.
 7. The station lookup default is 800 m, not 500 m. In the Step 4 samples, 373 of 586 installed stations had a rapid transit stop within 800 m, against 267 within 500 m.
 8. The window join uses `foreachBatch` with its state in PostgreSQL. Spark 4.1 streaming joins return every row in a time range, can't pick the newest full snapshot, and may drop data beyond the watermark depending on batch boundaries, so they can't give the same table at every replay speed. Rows are revised when late records arrive (Step 5, item 15).
 9. The expression rule replaces `trim`, `regex_extract`, `split_take` and `parse_date`. Step 10 only adds `dedupe`.
+10. Weather is matched per column: `temp_c` and `precipitation` each use the latest observation within 2 hours that has a value for that column. In the Step 5c replay, the latest observation before 08:00 on Dec 31 had no temperature.

@@ -206,6 +206,32 @@ def test_weather_window(spark):
         assert out[("s-kendall", at("08:00:00"))]["temp_c"] == temp, name
 
 
+def test_weather_columns_use_the_latest_observation_with_a_value(spark):
+    """temp_c and precipitation are chosen separately: an observation without a
+    temperature doesn't hide the previous temperature."""
+    trains = full_snapshot("08:01:00", [], prefix="N")
+    weather = [wx("07:00:00", 2.0, "rain"),
+               wx("07:54:00", None, "none"),     # newest, but no temperature
+               wx("06:30:00", 9.0, None)]
+    out = rows_of(step(spark, JoinState(), mk(spark, [bike("08:00:00")], trains, weather), CFG))
+    r = out[("s-kendall", at("08:00:00"))]
+    assert (r["temp_c"], r["precipitation"]) == (2.0, "none")
+    assert out == reference_table([bike("08:00:00")], trains, weather)
+    # neither column has a value within 2 hours
+    weather = [wx("07:54:00", None, None), wx("05:00:00", 1.0, "snow")]
+    out = rows_of(step(spark, JoinState(), mk(spark, [bike("08:00:00")], trains, weather), CFG))
+    r = out[("s-kendall", at("08:00:00"))]
+    assert (r["temp_c"], r["precipitation"]) == (None, None)
+
+
+def test_late_observation_with_only_a_temperature_revises_only_temp(spark):
+    trains = full_snapshot("07:59:30", []) + full_snapshot("08:00:30", [], prefix="N")
+    r1 = step(spark, JoinState(), mk(spark, [bike("08:00:00")], trains, [wx("07:00:00", 1.0, "rain")]), CFG)
+    r2 = step(spark, r1.state, mk(spark, weather=[wx("07:54:00", 3.0, None)]), CFG)
+    row = rows_of(r2)[("s-kendall", at("08:00:00"))]
+    assert (row["temp_c"], row["precipitation"]) == (3.0, "rain")
+
+
 # ---------- waiting, timeout and revisions ----------
 
 def test_bike_waits_for_a_newer_mbta_snapshot(spark):
@@ -358,7 +384,8 @@ def synthetic_records(lagging_bikes=False):
         if m == 5:
             snap.append(dict(snap[0]))  # duplicate message
         trains.extend(snap)
-    weather = [wx("06:30:00", 0.5, "none"), wx("07:50:00", 1.0, "rain"), wx("08:10:00", 2.0, "snow")]
+    weather = [wx("06:30:00", 0.5, "none"), wx("07:50:00", 1.0, "rain"), wx("08:10:00", 2.0, "snow"),
+               wx("08:16:00", None, "none")]    # no temperature: temp_c stays 2.0 from 08:10
     if lagging_bikes:
         weather.append(wx("08:05:20", 1.5, "rain"))
     for r in bikes:
@@ -410,7 +437,8 @@ def test_any_batch_split_gives_the_reference_table(spark, sizes):
     vals = list(expected.values())
     assert any(v["next_train_min_0"] is None and v["nearest_stop"] for v in vals)   # timeout / incomplete
     assert any(v["next_train_min_1"] is not None for v in vals)
-    assert {v["precipitation"] for v in vals} == {"rain", "snow"}
+    assert {v["precipitation"] for v in vals} == {"rain", "snow", "none"}
+    assert any(v["precipitation"] == "none" and v["temp_c"] == 2.0 for v in vals)   # from two observations
 
 
 def test_cut_inside_a_bike_snapshot_with_newer_mbta_and_weather_between(spark):

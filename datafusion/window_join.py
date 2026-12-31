@@ -15,8 +15,9 @@ Rules (plan Step 5, items 1 to 17):
 - A bike snapshot is joined only after an MBTA message newer than it has
   arrived, or once the newest bike time is `train_timeout` past it (then the
   waits are empty).
-- Weather: the latest observation from the `weather_lookback` before the bike
-  time. Not waited for.
+- Weather: for each weather column separately, the latest observation from the
+  `weather_lookback` before the bike time that has a value for that column, so
+  two columns can come from different observations. Not waited for.
 - Revisions: when a record arrives that a written row should have used, the row
   is recomputed and returned again. A bike snapshot is settled once an MBTA
   message and a weather observation newer than it have arrived, or once the
@@ -284,14 +285,24 @@ def step(spark, state, batch, cfg=WindowJoinConfig()):
     out_schema_rows = None
     if affected:
         full_secs = _epochs(snapshots.filter("is_full"), "snapshot_time")
-        weather_secs = _epochs(weather, "w_time") if weather is not None else []
+        wcols = list(cfg.weather_columns)
+        if weather is not None:
+            wtypes = [weather.schema[c].dataType for c in wcols]
+            wrows = [(r[0], r) for r in weather.select(F.unix_seconds("w_time"), *wcols).collect()]
+        else:
+            wtypes, wrows = [T.StringType()] * len(wcols), []
         decisions = []
         for t in affected:
             mbta_ready, _ = flags(meta, t)
             snap = max((s for s in full_secs if t - age <= s <= t), default=None) if mbta_ready else None
-            obs = max((w for w in weather_secs if t - lookback <= w <= t), default=None)
-            decisions.append((t, snap, obs))
-        dec = spark.createDataFrame(decisions, "t_s long, snap_s long, obs_s long")
+            values = []
+            for c in wcols:  # each column: latest observation in the window with a value for it
+                found = [(w, r[c]) for w, r in wrows if t - lookback <= w <= t and r[c] is not None]
+                values.append(max(found, key=lambda x: x[0])[1] if found else None)
+            decisions.append((t, snap, *values))
+        dec = spark.createDataFrame(decisions, T.StructType(
+            [T.StructField("t_s", T.LongType()), T.StructField("snap_s", T.LongType())]
+            + [T.StructField(f"_w_{c}", ty) for c, ty in zip(wcols, wtypes)]))
 
         base = pending.withColumn("t_s", F.unix_seconds(F.col(t_col))).join(F.broadcast(dec), "t_s")
         preds = predictions.withColumn("snap_s", F.unix_seconds("snapshot_time"))
@@ -310,13 +321,6 @@ def step(spark, state, batch, cfg=WindowJoinConfig()):
             waits = waits.withColumn(name, F.round((F.col(f"_next_{d}") - F.col("t_s")) / F.lit(60.0), 1))
 
         result = base.join(waits.select(key, "t_s", *cfg.wait_columns), [key, "t_s"], "left")
-        if weather is not None:
-            obs = weather.select(F.unix_seconds("w_time").alias("obs_s"),
-                                 *[F.col(c).alias(f"_w_{c}") for c in cfg.weather_columns])
-            result = result.join(F.broadcast(obs), "obs_s", "left")
-        else:
-            for c in cfg.weather_columns:
-                result = result.withColumn(f"_w_{c}", F.lit(None).cast("string"))
         out = result.select(
             *[F.col(c) for c in cfg.driver_columns],
             *[F.col(c) for c in cfg.wait_columns],

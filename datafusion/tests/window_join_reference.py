@@ -59,9 +59,10 @@ def reference_table(bikes, trains, weather, directions=(0, 1)):
             times = [x for x in times if x > t]
             row[f"next_train_min_{d}"] = (
                 _round1((min(times) - t).total_seconds() / 60.0) if times else None)
-        obs = max((w for w in weather if t - LOOKBACK <= w["event_time"] <= t),
-                  key=lambda w: w["event_time"], default=None)
-        row["temp_c"] = obs["temp_c"] if obs else None
-        row["precipitation"] = obs["precipitation"] if obs else None
+        for col in ("temp_c", "precipitation"):
+            # each column: the latest observation in the window that has a value for it
+            obs = max((w for w in weather if t - LOOKBACK <= w["event_time"] <= t and w[col] is not None),
+                      key=lambda w: w["event_time"], default=None)
+            row[col] = obs[col] if obs else None
         table[key] = row
     return table
