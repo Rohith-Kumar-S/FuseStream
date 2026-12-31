@@ -913,7 +913,8 @@ class PipelineUtils:
         from window_join_stream import TimeWindowSink
 
         df = self.temp_datasets_state[dataset]
-        url, user, password = export_data["jdbc_url"], export_data["jdbc_username"], export_data["jdbc_password"]
+        # The project database, login from .env (never stored with the target)
+        url, user, password = self.project_jdbc()
         table = self.target_table(export_data["jdbc_table_name"])
         checkpoint = self.checkpoint_path(dataset)
         replay = self.mode == "replay"

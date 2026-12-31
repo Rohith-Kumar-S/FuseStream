@@ -91,10 +91,7 @@ def test_upsert_option_on_the_target_page(spark, mongo_db):
     at = page("4_data_sinker.py", spark, mongo_db).run()
     assert not at.exception
     at.selectbox(key="target_type").set_value("jdbc").run()
-    at.text_input(key="jdbc_url").set_value("jdbc:postgresql://rk-postgres:5432/datafusion").run()
     at.text_input(key="jdbc_table_name").set_value("station_conditions").run()
-    at.text_input(key="jdbc_username").set_value("u").run()
-    at.text_input(key="jdbc_password").set_value("p").run()
     assert at.text_input(key="jdbc_key_columns").disabled
     at.checkbox(key="jdbc_upsert").check().run()
     assert at.text_input(key="jdbc_key_columns").value == "station_id, event_time"
@@ -105,6 +102,7 @@ def test_upsert_option_on_the_target_page(spark, mongo_db):
     saved = mongo_db.db_targets.find_one({"input_source": "uitest_5c"})["value"]["conditions_target"]
     assert saved["upsert"] is True and saved["key_columns"] == ["station_id", "event_time"]
     assert saved["jdbc_table_name"] == "station_conditions"
+    assert not {"jdbc_url", "jdbc_username", "jdbc_password"} & saved.keys()   # login stays in .env
 
 
 @needs_mongo

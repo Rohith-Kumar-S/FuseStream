@@ -46,10 +46,7 @@ def jdbc_target(dataset, table):
             "type": "jdbc",
             "datasets": [dataset],
             "part_of_stream": [],
-            "jdbc_url": JDBC_URL,
             "jdbc_table_name": table,
-            "jdbc_username": USER,
-            "jdbc_password": PASSWORD,
         },
     }
 

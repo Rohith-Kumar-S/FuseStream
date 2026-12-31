@@ -146,9 +146,7 @@ ROLES = {"bikes": "bikes_ds", "trains": "trains_ds", "weather": "weather_ds"}
 
 
 def target(upsert=True, key=("station_id", "event_time"), table="wj_engine_test"):
-    url, user, password = jdbc()
-    return {"type": "jdbc", "jdbc_url": url, "jdbc_username": user, "jdbc_password": password,
-            "jdbc_table_name": table, "upsert": upsert, "key_columns": list(key),
+    return {"type": "jdbc", "jdbc_table_name": table, "upsert": upsert, "key_columns": list(key),
             "datasets": ["conditions"], "part_of_stream": ["conditions"]}
 
 

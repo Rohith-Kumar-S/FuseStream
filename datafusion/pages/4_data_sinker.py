@@ -56,17 +56,6 @@ def save_target():
         if target_type == "jdbc":
             try:
                 if (
-                    "jdbc_url" in st.session_state
-                    and st.session_state["jdbc_url"].strip() != ""
-                ):
-                    # Trim stray spaces from pasted values (a leading space breaks the JDBC URL)
-                    st.session_state.targets[new_target_name]["jdbc_url"] = (
-                        st.session_state["jdbc_url"].strip()
-                    )
-                else:
-                    raise Exception("JDBC URL cannot be empty.")
-
-                if (
                     "jdbc_table_name" in st.session_state
                     and st.session_state["jdbc_table_name"].strip() != ""
                 ):
@@ -76,26 +65,6 @@ def save_target():
                     )
                 else:
                     raise Exception("JDBC Table Name cannot be empty.")
-                if (
-                    "jdbc_username" in st.session_state
-                    and st.session_state["jdbc_username"].strip() != ""
-                ):
-                    # Trim stray spaces from pasted values (a leading space breaks the JDBC URL)
-                    st.session_state.targets[new_target_name]["jdbc_username"] = (
-                        st.session_state["jdbc_username"].strip()
-                    )
-                else:
-                    raise Exception("JDBC Username cannot be empty.")
-
-                if (
-                    "jdbc_password" in st.session_state
-                    and st.session_state["jdbc_password"] != ""
-                ):
-                    st.session_state.targets[new_target_name]["jdbc_password"] = (
-                        st.session_state["jdbc_password"]
-                    )
-                else:
-                    raise Exception("JDBC Password cannot be empty.")
                 upsert = bool(st.session_state.get("jdbc_upsert"))
                 st.session_state.targets[new_target_name]["upsert"] = upsert
                 if upsert:
@@ -164,33 +133,15 @@ else:
                 key="target_type",
             )
         if st.session_state.target_type == "jdbc":
-            col1, col2, col3 = st.columns([4, 4, 6])
+            col1, col2 = st.columns([4, 10])
             with col1:
-                st.text_input(
-                    "JDBC URL",
-                    key="jdbc_url",
-                    placeholder="e.g. jdbc:postgresql://localhost:5432/mydb",
-                )
-            with col2:
                 st.text_input(
                     "Database Table Name",
                     key="jdbc_table_name",
                     placeholder="e.g. my_table",
                 )
-            col1, col2, col3 = st.columns([4, 4, 6])
-            with col1:
-                st.text_input(
-                    "Username",
-                    key="jdbc_username",
-                    placeholder="e.g. my_username",
-                )
-            with col2:
-                st.text_input(
-                    "Password",
-                    key="jdbc_password",
-                    placeholder="e.g. my_password",
-                    type="password",
-                )
+            st.caption("Writes to the project's PostgreSQL database. The login comes from .env and "
+                       "isn't saved with the target.")
             col1, col2, col3 = st.columns([4, 4, 6], vertical_alignment="bottom")
             with col1:
                 st.checkbox(
