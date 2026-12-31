@@ -144,9 +144,7 @@ def Spark_Data_Fusion():
     jar_path = os.path.join("dependencies", "jars", "postgresql-42.7.7.jar")
     return (
         SparkSession.builder.config("spark.streaming.stopGracefullyOnShutdown", True)
-        .config(
-            "spark.jars.packages", "org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.4"
-        )
+        # The Kafka connector is in /opt/spark/jars (see Dockerfile), not downloaded here
         .config("spark.jars", jar_path)
         .config("spark.sql.ansi.enabled", False)
         .config("spark.sql.session.timeZone", "UTC")
