@@ -70,7 +70,7 @@ Weather ───┘             │                                │
 
 ## Output table
 
-Table name is `station_conditions`, with one row per station per bike snapshot. The key is `station_id` plus `event_time`.
+Table name is `station_conditions`, with one row per station per bike snapshot. The key is `station_id` plus `event_time`. Replays write the same columns to `station_conditions_replay`, so replay runs never overwrite live rows.
 
 | Column | Meaning |
 |---|---|
@@ -82,14 +82,14 @@ Table name is `station_conditions`, with one row per station per bike snapshot. 
 | `temp_c` | From weather |
 | `precipitation` | `none`, `rain`, `snow` or `mixed`, from weather `presentWeather`, then `textDescription`. Empty if both are missing |
 
-`precipitation` mapping. Use `presentWeather` when it is present, and `textDescription` only when it is missing.
+`precipitation` mapping. First drop `presentWeather` items marked as in the vicinity (`inVicinity` true). Use `presentWeather` when at least one item is left. If it is missing, null or empty, use `textDescription`, ignoring conditions described as in the vicinity. Leave `precipitation` empty if both are missing. For example, an empty list with "Light Rain" gives `rain`.
 
 | Value | `presentWeather` weather types | `textDescription` contains |
 |---|---|---|
 | `rain` | rain, drizzle, freezing rain, freezing drizzle, thunderstorms with rain, hail | Rain, Drizzle, Showers (not Snow Showers), Thunderstorm, Hail |
 | `snow` | snow, snow showers, snow grains, snow pellets, ice pellets, ice crystals | Snow, Snow Showers, Snow Grains, Snow Pellets, Ice Pellets, Ice Crystals |
 | `mixed` | rain and snow types together | rain and snow words together, such as Rain and Snow |
-| `none` | anything else, including an empty list | anything else, such as Cloudy or Fog |
+| `none` | anything else | anything else, such as Cloudy or Fog |
 
 Spark 4.0 changed how timestamps map to PostgreSQL over JDBC. Create the table with an explicit type for `event_time` and don't let the JDBC writer choose it. Use UTC everywhere: in the Spark session time zone, the database and stored values.
 
@@ -165,10 +165,10 @@ Add this as a new fusion type next to the existing joins. The bike snapshot driv
 1. Match records on `event_time`, never on arrival time. Arrival and departure times are only used to compute the wait.
 2. Leave train or weather columns empty when nothing matches.
 3. Never match a record from after the snapshot.
-4. Spark 3.3 has limits on chaining stateful streaming operations. **Verify** what the version chosen in Step 0 supports, compare at least two approaches such as time buckets and `foreachBatch`, and get approval before coding.
+4. Spark 3.3 has limits on chaining stateful streaming operations. **Verify** what the version chosen in Step 0 supports, compare at least two approaches such as time buckets and `foreachBatch`, and get approval before coding. Decided: `foreachBatch` with the join state in PostgreSQL (see Decisions made).
 5. Write to PostgreSQL as an upsert on the table key so reruns don't create duplicates.
-6. If `foreachBatch` is used, it must wait briefly for the matching MBTA snapshot before joining a bike snapshot, so a replay gives the same table every time. This applies to trains only. Weather is not waited for.
-7. Within the chosen MBTA snapshot, find the soonest predicted arrival after the bike snapshot's `event_time` for each stop and direction. The wait is that arrival minus the bike snapshot's `event_time`, in minutes.
+6. `foreachBatch` must wait for the matching MBTA snapshot before joining a bike snapshot (item 13), so a replay gives the same table every time. This applies to trains only. Weather is not waited for.
+7. Within the chosen MBTA snapshot, find the soonest predicted arrival after the bike snapshot's `event_time` for each stop and direction. The wait is that arrival minus the bike snapshot's `event_time`, in minutes, rounded to 0.1 minute.
 8. If a stop has no arrival time, such as the first stop of a trip, use its departure time.
 9. Skip `CANCELED` trips and skipped stops. Keep `ADDED` trips.
 10. Leave a direction's column empty if there is no prediction, including the missing direction at end-of-line stops.
@@ -176,15 +176,28 @@ Add this as a new fusion type next to the existing joins. The bike snapshot driv
 12. An MBTA snapshot is full when the number of distinct trip IDs with its `header.timestamp` reaches its `snapshot_size`, so duplicate messages don't matter. Skip incomplete snapshots.
 13. Join a bike snapshot only after an MBTA snapshot newer than it has arrived. Then use the newest full snapshot at or before the bike snapshot's `event_time`.
 14. If the newest bike `event_time` is 5 minutes past a waiting bike snapshot and no newer MBTA snapshot has arrived, write that row with empty waits. Use event time, not clock time, so replay speed doesn't change the result.
+15. Revisions. If a record arrives later that a written row should have used, recompute the row and upsert it again. This covers a newer MBTA snapshot after a timeout row (item 14) and a late weather observation. A bike snapshot is settled once both an MBTA snapshot and a weather observation newer than it have arrived, or once the newest bike `event_time` is 2 hours past it. This makes the final table the same at any replay speed and with any micro-batch sizes.
+16. Only recompute bike snapshots that the batch's new records can change, and only write rows whose values changed.
+17. The join state is kept in PostgreSQL tables, one set for live and one for replay, so it survives a Spark restart. Every state and output write is an upsert, so a batch that runs twice after a crash gives the same tables. A replay run clears its own checkpoint, state and `station_conditions_replay` first.
+18. In the UI this is a new "time window" fusion type on the Fuse page, built from datasets prepared with the existing rules (flatten, explode, filter, cast, rename) and two existing column joins with the lookup tables. It also needs these additions:
+    1. An "expression" rule that sets a column from a Spark SQL expression. Row level functions only. Every function is checked against an allowed list, `reflect`, `java_method` and `try_reflect` are always blocked, and the expression must be deterministic. The `precipitation` mapping is written as an expression.
+    2. A "keep rows with empty lists" option on Explode, so MBTA trips without stops still count toward `snapshot_size`.
+    3. A database table source, for the Step 4 lookup tables.
+    4. Several streams in one input source.
+    5. An upsert option on the JDBC target. It creates the table with explicit column types and the table key.
+    6. A live or replay choice on the execute page, which switches between `live.*` and `replay.*` topics with separate checkpoints and state.
+19. Build in four parts and stop for approval after each: 5a the additions in item 18, 1 to 4. 5b the join logic with unit tests. 5c the streaming wiring, state tables, upsert target and UI. 5d the replay proof.
+20. The replay proof (5d) replays one window three times into a fresh `station_conditions_replay`: at max speed, at 30x, and at max speed with small micro-batches that split MBTA snapshots. All three tables must be identical, and must equal the table from a plain Python reference implementation of these rules, kept in the repo's tests. Measure batch time at 30x and show it keeps up with the replay. Run the proof on data already recorded, then repeat it on the Jan 5 weekday rush hour.
+21. Before every upsert (state tables and output), remove duplicate keys within the batch. PostgreSQL rejects an upsert that touches the same row twice in one statement. Part 5c adds a test with the same message twice in one batch.
 
 ### Step 6. Dashboard page
 
-Add one Streamlit page showing the latest `station_conditions` rows, sorted by fewest bikes, with a simple map. Show whether the data is live or replayed, and the replay speed.
+Add one Streamlit page showing the latest `station_conditions` rows, sorted by fewest bikes, with a simple map. Show whether the data is live or replayed, and the replay speed. Replayed rows come from `station_conditions_replay`.
 
 ### Phase 1 is done when
 
 1. All three live feeds run together and fill `station_conditions`.
-2. A replayed rush hour produces the same table each time it runs.
+2. A replayed rush hour produces the same table each time it runs, at max speed, at 30x and with small micro-batches, and it equals the reference implementation's table.
 3. Unit tests on small hand made data cover matching, missing, late and future records in the window join.
 4. The batch pipeline from Step 0 still works.
 
@@ -219,7 +232,7 @@ The LLM only writes rules. It never processes the full data and is never called 
 
 ### Step 10. New rule operations
 
-Add `trim`, `regex_extract`, `split_take`, `parse_date` and `dedupe`, each with tests. If Step 1 shows any of these aren't needed for this use case, say so before building them.
+Add `dedupe`, with tests. The expression rule from Step 5 already covers the other four planned operations: `trim` with `trim()`, `regex_extract` with `regexp_extract()`, `split_take` with `split(x, ',')[n]`, and `parse_date` with `to_timestamp(x, format)`. `dedupe` compares rows with each other, so an expression can't do it.
 
 ### Step 11. Choose the local model
 
@@ -296,7 +309,7 @@ Update the README with the architecture, how to run it, measured results and kno
 Known limits to include:
 
 1. At stops shared by several lines, the wait is the soonest train in that direction across all lines.
-2. Weather observations arrive up to about 25 minutes late, so live rows may use the previous observation.
+2. Weather observations arrive up to about 25 minutes late, so a live row may show the previous observation for up to about 25 minutes before it is corrected.
 3. Bike stations are matched to train stops by straight line distance (800 m by default), so the real walk can be longer, for example around a river or a highway.
 
 ---
@@ -322,3 +335,5 @@ These are possible later and should not be built now.
 5. Train wait replaces train delay. In Step 1, 166 of 174 subway trip IDs matched the schedule, but predicted times often didn't (Green-E: 30–40% off by more than 10 minutes). So `next_train_min_0` and `next_train_min_1` come from live predictions only.
 6. `precipitation` (`none`, `rain`, `snow`, `mixed`) replaces `is_raining`.
 7. The station lookup default is 800 m, not 500 m. In the Step 4 samples, 373 of 586 installed stations had a rapid transit stop within 800 m, against 267 within 500 m.
+8. The window join uses `foreachBatch` with its state in PostgreSQL. Spark 4.1 streaming joins return every row in a time range, can't pick the newest full snapshot, and may drop data beyond the watermark depending on batch boundaries, so they can't give the same table at every replay speed. Rows are revised when late records arrive (Step 5, item 15).
+9. The expression rule replaces `trim`, `regex_extract`, `split_take` and `parse_date`. Step 10 only adds `dedupe`.
