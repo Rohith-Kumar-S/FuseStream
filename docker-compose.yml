@@ -107,6 +107,26 @@ services:
     container_name: poller-weather
     command: ["python", "weather.py"]
 
+  # Replay script (Step 3): run on demand, never started by `docker compose up`
+  #   docker compose run --rm replay --date 2027-01-05 --start 07:00 --end 10:00 --speed 30
+  replay:
+    <<: *poller
+    container_name: replay
+    profiles: ["tools"]
+    restart: "no"
+    entrypoint: ["python", "replay.py"]
+    command: []
+    environment:
+      TZ: UTC
+      KAFKA_BOOTSTRAP: rk-kafka:29093
+      RAW_ROOT: /data/raw
+      MONGO_URI: mongodb://${MONGO_USER}:${MONGO_PASSWORD}@rk-mongo:27017
+    volumes:
+      - ./data/raw:/data/raw:ro
+    depends_on:
+      - rk-kafka
+      - rk-mongo
+
 volumes:
   streaming_data:
   mongo_data:

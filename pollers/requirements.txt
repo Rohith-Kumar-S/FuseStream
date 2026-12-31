@@ -1,2 +1,3 @@
 confluent-kafka==2.16.2
+pymongo==4.18.3
 pytest==9.2.0

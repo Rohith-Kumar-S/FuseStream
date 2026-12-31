@@ -129,11 +129,12 @@ class Publisher:
             self.failed += 1
             log.error("delivery failed: %s", err)
 
-    def publish(self, items, flush_timeout=30):
-        """items: iterable of (key, message dict). Returns the number not yet delivered after flush."""
+    def publish(self, items, flush_timeout=30, topic=None):
+        """items: iterable of (key, message dict). Returns the number not yet delivered after flush.
+        `topic` overrides the default topic (the replay script sends to three topics)."""
         for key, msg in items:
             self.producer.produce(
-                self.topic,
+                topic or self.topic,
                 key=str(key).encode("utf-8"),
                 value=json.dumps(msg, separators=(",", ":")).encode("utf-8"),
                 on_delivery=self._on_delivery,
