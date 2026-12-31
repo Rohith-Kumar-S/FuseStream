@@ -1,8 +1,8 @@
-# DataFusion Plan
+# FuseStream Plan
 
 ## Goal
 
-Rework the DataFusion course project so it can join several live data sources owned by different organizations, catch bad records, and repair itself when a source changes its schema.
+Rework the DataFusion course project into FuseStream, which can join several live data sources owned by different organizations, catch bad records, and repair itself when a source changes its schema.
 
 The demo use case is Boston mobility. It answers one question.
 
@@ -60,7 +60,7 @@ MBTA ──────┼─> pollers ──┬─> raw files ──> replay sc
 Weather ───┘             │                                │
                          └────────> Kafka <───────────────┘
                                       │
-                               DataFusion (Spark)
+                               FuseStream (Spark)
                           rules > checks > window join
                                  │             │
                             PostgreSQL     quarantine
@@ -120,7 +120,7 @@ Write one small poller per live feed.
 2. Append the same messages to compressed files in `data/raw/<source>/<date>/`.
 3. Send one message per bike station and one per MBTA trip, since a full MBTA response may exceed Kafka's default message limit.
 4. Keep only MBTA rapid transit routes.
-5. Leave the nested MBTA structure as it is so DataFusion does the exploding and flattening.
+5. Leave the nested MBTA structure as it is so FuseStream does the exploding and flattening.
 6. Log failed requests and retry. One feed failing must not stop the others.
 7. Event time per source: bikes use the feed's `last_updated`. MBTA uses `header.timestamp` for every trip in a pull, and keeps `trip_update.timestamp` in the payload. Weather uses the observation's `timestamp`.
 8. MBTA messages also carry `snapshot_size` in the wrapper: the number of distinct rapid transit trip IDs in that pull.
@@ -298,7 +298,7 @@ Label this as simulated. Bluebikes has not made this change.
 Record it from a clean start on one machine.
 
 1. **Live feeds.** Real records arriving in Kafka from all three sources.
-2. **Setup.** Sources, rules and the window join in the DataFusion UI.
+2. **Setup.** Sources, rules and the window join in the FuseStream UI.
 3. **Replay.** A recorded weekday rush hour with the table and map updating. Show the replay speed on screen.
 4. **Drift.** The schema change, quarantine, proposed fix, approval and recovery. Say that the change is simulated.
 

@@ -5,7 +5,7 @@ from pymongo import MongoClient
 
 
 st.set_page_config(
-    page_title="Data Fusion Pipeline",
+    page_title="FuseStream",
     page_icon=":bar_chart:",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -161,7 +161,7 @@ if st.session_state.pipeline_db is None:
     db = client["datafusion"]
     st.session_state.pipeline_db = db
 
-st.title("Data Fusion Pipeline")
+st.title("FuseStream")
 pages = {
     "": [
         st.Page(os.path.join("pages", "1_data_injestion.py"), title="Injest Data"),
