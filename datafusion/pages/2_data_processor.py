@@ -299,6 +299,15 @@ else:
                     st.session_state.selected_dataset
                 ].columns
             )
+            # Also offer columns made by earlier processes (after Test Rule), and any
+            # column a saved process already uses, so a Filter can use an Expression's column.
+            processed = st.session_state.temp_datasets.get(st.session_state.selected_dataset)
+            if processed is not None:
+                dataset_columns.extend(c for c in processed.columns if c not in dataset_columns)
+            for saved in (rules.get(rule, {}).get(selected_dataset, []) if isinstance(rules, dict) else []):
+                ref = saved.get("data_map", {}).get("source_reference")
+                if isinstance(ref, str) and ref and ref not in dataset_columns:
+                    dataset_columns.append(ref)
             for i, process in enumerate(
                 rules[rule][selected_dataset]
                 if rule in rules and selected_dataset in rules[rule]

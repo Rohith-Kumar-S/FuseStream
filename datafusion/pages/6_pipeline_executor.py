@@ -1,6 +1,7 @@
 import streamlit as st
 import copy
-from pipeline_engine import Pipeline
+from datetime import datetime, timezone
+from pipeline_engine import Pipeline, wait_for_replay
 from pipeline_utils import PipelineUtils
 import time
 import threading
@@ -14,7 +15,7 @@ if not st.session_state.pipelines:
 if st.session_state.active_streams_key is None:
     st.session_state.active_streams_key, st.session_state.db_active_pipe_streams, st.session_state.active_streams = pipeline_utils.load_active_streams()
 
-col1, col2 = st.columns([10, 1.6], vertical_alignment="bottom")
+col1, col_mode, col2 = st.columns([7.5, 2.5, 1.6], vertical_alignment="bottom")
 
 if "pipes" not in st.session_state:
     st.session_state.pipes = list(st.session_state.active_streams.keys())
@@ -22,8 +23,13 @@ if "pipes" not in st.session_state:
 
 if "allowed_pipes" not in st.session_state:
     st.session_state.allowed_pipes = list(st.session_state.pipelines.keys())
+
+if "pipe_modes" not in st.session_state:
+    st.session_state.pipe_modes = {}   # pipeline -> (mode, time Execute was clicked)
     
 def restart_pipeline(selected_pipeline, i):
+    mode = st.session_state.pipe_modes.get(selected_pipeline, ("live", None))[0]
+    st.session_state.pipe_modes[selected_pipeline] = (mode, datetime.now(timezone.utc))
     st.session_state.progress_data[i] = {"progress": 0, "status": f"Initializing {selected_pipeline} pipeline..."}
     st.session_state[f"thread{i}"] = False
 
@@ -33,6 +39,16 @@ with col1:
         options=st.session_state.allowed_pipes,
         index=0,
         key="selected_pipeline",
+    )
+
+with col_mode:
+    st.segmented_control(
+        "Mode",
+        ["Live", "Replay"],
+        default="Live",
+        key="run_mode",
+        help="Live reads the live.* topics. Replay reads the replay.* topics, writes to <table>_replay "
+             "tables with its own checkpoints and state, and starts clean each time.",
     )
 
 with col2:
@@ -47,6 +63,8 @@ with col2:
 
 def execute(selected_pipeline):
     """Execute the selected pipeline."""
+    mode = (st.session_state.get("run_mode") or "Live").lower()
+    st.session_state.pipe_modes[selected_pipeline] = (mode, datetime.now(timezone.utc))
     st.session_state.allowed_pipes.remove(selected_pipeline)
     st.session_state.pipes.append(selected_pipeline)
     
@@ -79,17 +97,28 @@ def generate_pipeline_data(selected_pipeline):
    
     return pipeline_data, is_part_of_stream
 
-def execute_pipeline(selected_pipeline, pipeline_data, j, progress_data, exported_paths, query, spark):
+def execute_pipeline(selected_pipeline, pipeline_data, j, progress_data, exported_paths, query, spark,
+                     mode="live", clicked_at=None):
     """
     Execute the selected pipeline.
     """
-    engine = Pipeline(spark=spark)
-    progress_data[j] = {"progress":10, "status": f"Pipeline {selected_pipeline} initiated!"}
+    progress_data[j] = {"progress":10, "status": f"Pipeline {selected_pipeline} initiated ({mode})!"}
     try:
+        engine = Pipeline(spark=spark, mode=mode, pipeline_name=selected_pipeline)
         engine.execute(pipeline_data, j, progress_data)
         if engine.get_exported_paths():
             exported_paths[j] = engine.get_exported_paths()
         if engine.get_queries():
+            if mode == "replay":
+                progress_data[j] = {"progress": 95, "status": "Waiting for a replay run to start: "
+                                    "`docker compose run --rm replay --date YYYY-MM-DD --start HH:MM --end HH:MM --speed 10`"}
+                run = wait_for_replay(progress_data, j, clicked_at or datetime.now(timezone.utc))
+                if run is None:
+                    return
+                progress_data[j] = {"progress": 95, "status": f"Replaying {run['date']} {run['start_local']}-"
+                                    f"{run['end_local']} at {run['speed']}x into the _replay tables"}
+            else:
+                progress_data[j] = {"progress": 95, "status": "Reading the live topics"}
             print("Starting query execution", flush=True)
             query[j] = [q.start() for q in engine.get_queries()]
             for started in query[j]:
@@ -148,6 +177,17 @@ def stop_stream(i, pipe):
     """
     Stop the stream for a specific pipeline.
     """
+    if st.session_state.query.get(i, None) is None:
+        # still waiting for a replay run: tell the thread to give up
+        st.session_state.progress_data[i] = {"progress": 100, "status": f"Stream {pipe} stopped"}
+        st.session_state.part_of_stream[i] = False
+        st.session_state.active_streams.pop(pipe, None)
+        st.session_state.db_active_pipe_streams.update_one(
+                    {"_id": ObjectId(st.session_state.active_streams_key)},
+                    {"$set": {"value": st.session_state.active_streams}},
+        )
+        st.toast(f"Stream {pipe} stopped.", icon="✅")
+        return
     if st.session_state.query.get(i, None) is not None:
         for started in st.session_state.query[i]:
             started.stop()
@@ -191,9 +231,11 @@ with st.container(height=415):
                     st.button(f"Restart Pipeline", key=f"restart_pipeline_{i}", on_click=lambda pipe=pipe, i=i: restart_pipeline(pipe, i))
 
             with col1:
+                mode = st.session_state.pipe_modes.get(pipe, ("live", None))[0]
                 if st.session_state.part_of_stream[i]:
-                    label = f"Executing {pipe} stream..."
+                    label = f"Executing {pipe} stream ({mode})..."
                     custom_progress_bar(label)
+                    st.caption(st.session_state.progress_data.get(i, {}).get("status", ""))
                 else:
                     percent = st.session_state.progress_data.get(i, {}).get('progress', 0)
                     label = st.session_state.progress_data.get(i, {}).get('status', "Starting Pipeline...")
@@ -207,7 +249,8 @@ with st.container(height=415):
             
             if not st.session_state[f"thread{i}"]:
                 print(f"Starting thread for {pipe}", flush=True)
-                t = threading.Thread(target=execute_pipeline, args=(pipe, pipeline_data, i, st.session_state.progress_data, st.session_state.exported_paths, st.session_state.query, st.session_state.spark), daemon=True)
+                mode, clicked_at = st.session_state.pipe_modes.get(pipe, ("live", None))
+                t = threading.Thread(target=execute_pipeline, args=(pipe, pipeline_data, i, st.session_state.progress_data, st.session_state.exported_paths, st.session_state.query, st.session_state.spark, mode, clicked_at), daemon=True)
                 t.start()
                 st.session_state.child_threads.append(t)
                 st.session_state[f"thread{i}"] = True

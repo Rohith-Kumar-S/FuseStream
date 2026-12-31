@@ -21,6 +21,28 @@ def add_to_conversion(target_name, dataset, format_key):
     )
 
 
+def saved_outputs_and_streams():
+    """Fused datasets of this input's saved fusions, and which datasets are streams:
+    the input source's streams and anything fused from one. Read from MongoDB, so
+    it also works in a new session."""
+    utils = PipelineUtils(pipeline_db=st.session_state.pipeline_db)
+    utils.load_input_sources(read_only=True)
+    source = (utils.get_inputs() or {}).get(st.session_state.input_loaded, {})
+    streams = set(st.session_state.part_of_stream) | {s.get("dataframe_name") for s in PipelineUtils.stream_specs(source)}
+    utils.load_fusions(st.session_state.input_loaded, read_only=True)
+    names = []
+    for processes in (utils.get_fusions() or {}).values():
+        for p in processes:
+            name = p.get("fused_dataset_name")
+            if not name:
+                continue
+            names.append(name)
+            inputs = list(p.get("datasets_to_fuse", [])) + list((p.get("time_window") or {}).values())
+            if any(d in streams for d in inputs):
+                streams.add(name)
+    return names, streams
+
+
 def save_target():
     """Save the target configuration."""
     if st.session_state["target_name"] != "":
@@ -28,10 +50,8 @@ def save_target():
         new_target_name = st.session_state["target_name"]
         target_type = st.session_state["target_type"]
         target_datasets = st.session_state["target_datasets"]
-        part_of_stream = []
-        for dataset in target_datasets:
-            if dataset in st.session_state.part_of_stream:
-                part_of_stream.append(dataset)
+        _, streams = saved_outputs_and_streams()
+        part_of_stream = [d for d in target_datasets if d in streams]
         st.session_state.targets[new_target_name] = temp
         if target_type == "jdbc":
             try:
@@ -76,6 +96,13 @@ def save_target():
                     )
                 else:
                     raise Exception("JDBC Password cannot be empty.")
+                upsert = bool(st.session_state.get("jdbc_upsert"))
+                st.session_state.targets[new_target_name]["upsert"] = upsert
+                if upsert:
+                    key_columns = [c.strip() for c in st.session_state.get("jdbc_key_columns", "").split(",") if c.strip()]
+                    if not key_columns:
+                        raise Exception("Upsert needs at least one table key column.")
+                    st.session_state.targets[new_target_name]["key_columns"] = key_columns
             except Exception as e:
                 st.toast(e, icon="❌")
                 del st.session_state.targets[new_target_name]
@@ -164,6 +191,23 @@ else:
                     placeholder="e.g. my_password",
                     type="password",
                 )
+            col1, col2, col3 = st.columns([4, 4, 6], vertical_alignment="bottom")
+            with col1:
+                st.checkbox(
+                    "Upsert on table key",
+                    key="jdbc_upsert",
+                    help="Insert new rows and update existing ones by the table key, so reruns don't create "
+                         "duplicates. The table is created with explicit column types and the key as its "
+                         "primary key. A time window dataset needs this, with key station_id, event_time.",
+                )
+            with col2:
+                st.text_input(
+                    "Table key columns",
+                    key="jdbc_key_columns",
+                    value="station_id, event_time",
+                    disabled=not st.session_state.get("jdbc_upsert"),
+                    help="Comma separated.",
+                )
         col1, col2 = st.columns([5, 8])
         with col1:
             st.text_input("Target name", key="target_name")
@@ -173,6 +217,8 @@ else:
             print("f datasets:", st.session_state.fusion_dataset_names, flush=True)
             target_datasets = list(st.session_state.datasets.keys())
             target_datasets.extend(st.session_state.fusion_dataset_names)
+            target_datasets.extend(saved_outputs_and_streams()[0])
+            target_datasets = list(dict.fromkeys(target_datasets))
             st.multiselect(
                 "Datasets to be sent to the target",
                 options=target_datasets,
@@ -217,6 +263,13 @@ else:
                 st.write(f"**Target Path:** {target['path']}")
             if "datasets" in target:
                 st.write(f"**Datasets:** {', '.join(target['datasets'])}")
+            if target.get("type") == "jdbc":
+                st.write(f"**Table:** {target.get('jdbc_table_name', '')} (replay runs write to "
+                         f"{target.get('jdbc_table_name', '')}_replay)")
+                if target.get("upsert"):
+                    st.write(f"**Upsert on key:** {', '.join(target.get('key_columns', []))}")
+                else:
+                    st.write("**Write mode:** append")
             if "conversions" in target:
                 st.write(f"**Conversions:** {', '.join(target['conversions'])}")
                 st.write(

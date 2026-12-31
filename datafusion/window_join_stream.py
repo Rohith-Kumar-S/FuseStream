@@ -19,7 +19,7 @@ import time
 import pyspark.sql.functions as F
 from pyspark.sql import types as T
 
-from window_join import PREDICTIONS, SNAPSHOTS, TRIPS, JoinState, WindowJoinConfig, step
+from window_join import HASH, PREDICTIONS, SNAPSHOTS, TRIPS, Batch, JoinState, WindowJoinConfig, step
 
 log = logging.getLogger("window_join")
 
@@ -334,3 +334,85 @@ class WindowJoinRunner:
         timing = {"batch_id": batch_id, "join_s": round(t1 - t0, 2), "save_s": round(t2 - t1, 2), **res.stats}
         self.timings.append(timing)
         return timing
+
+
+# ---------- the time window fusion in a pipeline ----------
+
+ROLE_COL, ROW_COL = "_wj_role", "_wj_row"
+ROLES = ("bikes", "trains", "weather")
+ROLE_LABELS = {"bikes": "Bike snapshots (drives the join)", "trains": "Train predictions", "weather": "Weather"}
+
+
+def role_columns(cfg=WindowJoinConfig()):
+    """{role: (required columns, optional columns)}"""
+    trains_optional = (cfg.train_platform, cfg.train_stop, cfg.train_direction, cfg.train_arrival,
+                       cfg.train_departure, cfg.train_trip_status, cfg.train_stop_status)
+    return {
+        "bikes": (tuple(cfg.driver_columns), ()),
+        "trains": ((cfg.train_time, cfg.train_trip, cfg.train_size), trains_optional),
+        "weather": ((cfg.weather_time,) + tuple(cfg.weather_columns), ()),
+    }
+
+
+def check_role_columns(role, columns, cfg=WindowJoinConfig()):
+    """-> (missing required columns, missing optional columns)"""
+    required, optional = role_columns(cfg)[role]
+    return [c for c in required if c not in columns], [c for c in optional if c not in columns]
+
+
+def tag_streams(dfs, cfg=WindowJoinConfig()):
+    """Pack the three prepared datasets into one stream: (role, JSON row).
+
+    One streaming query then reads all three sources, so every micro-batch holds
+    whatever arrived from each of them. Returns (union DataFrame, {role: schema})."""
+    parts, schemas = [], {}
+    for role in ROLES:
+        df = dfs[role]
+        missing, _ = check_role_columns(role, df.columns, cfg)
+        if missing:
+            raise ValueError(f"time window: the {role} dataset has no column(s) {missing}")
+        required, optional = role_columns(cfg)[role]
+        cols = list(required) + [c for c in optional if c in df.columns]
+        df = df.select(*cols)
+        schemas[role] = df.schema
+        parts.append(df.select(F.lit(role).alias(ROLE_COL), F.to_json(F.struct(*cols)).alias(ROW_COL)))
+    return parts[0].unionByName(parts[1]).unionByName(parts[2]), schemas
+
+
+class TimeWindowSink:
+    """foreachBatch target of a time window fusion: unpacks the roles, runs the
+    join step and writes state and output to PostgreSQL."""
+
+    def __init__(self, spark, schemas, url, user, password, state_set, output_table, cfg=WindowJoinConfig()):
+        self.spark, self.schemas, self.cfg = spark, schemas, cfg
+        self.store = PostgresJoinStore(spark, url, user, password, state_set, output_table, cfg)
+        self.runner = WindowJoinRunner(spark, self.store, cfg)
+        bikes = schemas["bikes"]
+        fields = [T.StructField(f.name, T.TimestampType()) if f.name == cfg.driver_time else f
+                  for f in (bikes[c] for c in cfg.driver_columns)]
+        self.pending_schema = T.StructType(fields + [T.StructField(HASH, T.StringType())])
+        self.weather_schema = T.StructType([T.StructField("w_time", T.TimestampType())]
+                                           + [schemas["weather"][c] for c in cfg.weather_columns])
+
+    def prepare(self, clear=False):
+        out = self.runner.output_schema(self.pending_schema, self.weather_schema)
+        self.store.ensure_tables(self.pending_schema, self.weather_schema, out)
+        if clear:
+            self.store.clear()
+        self.runner.start(self.pending_schema, self.weather_schema)
+
+    def parse(self, df, role):
+        return (df.filter(F.col(ROLE_COL) == role)
+                .select(F.from_json(F.col(ROW_COL), self.schemas[role]).alias("r")).select("r.*"))
+
+    def __call__(self, df, batch_id):
+        df = df.persist()
+        try:
+            present = {r[0] for r in df.select(ROLE_COL).distinct().collect()}
+            batch = Batch(**{role: self.parse(df, role) if role in present else None for role in ROLES})
+            timing = self.runner.process(batch, batch_id)
+            if timing:
+                log.info("time window batch %s", timing)
+                print(f"time window batch {timing}", flush=True)
+        finally:
+            df.unpersist()

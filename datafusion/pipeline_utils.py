@@ -4,6 +4,7 @@ from urllib.parse import urlparse
 import requests
 import os
 import random
+import shutil
 import string
 import streamlit as st
 import time
@@ -58,6 +59,27 @@ class PipelineUtils:
         self.fusions = None
         self.targets = None
         self.pipelines = {}
+        # set by the pipeline engine: live or replay, and the pipeline's name
+        self.mode = "live"
+        self.pipeline_name = "pipeline"
+        self.time_windows = {}   # fused dataset name -> {role: schema}
+
+    def checkpoint_path(self, dataset):
+        """Live and replay runs of a pipeline never share a checkpoint."""
+        return os.path.join("checkpoint_dir", self.pipeline_name, self.mode, dataset)
+
+    def target_table(self, table):
+        """Replay runs write to <table>_replay, so they never touch live rows."""
+        return f"{table}_replay" if self.mode == "replay" else table
+
+    def state_set(self):
+        """Window join state set: one per pipeline for live, one for replay."""
+        return re.sub(r"[^A-Za-z0-9_]", "_", f"{self.pipeline_name}_{self.mode}").lower()
+
+    @staticmethod
+    def replay_topic(topic):
+        """live.bikes -> replay.bikes; other topics are left as they are."""
+        return "replay." + topic[len("live."):] if topic.startswith("live.") else topic
 
     def get_datasets_state(self):
         """Return the current state of datasets."""
@@ -812,6 +834,27 @@ class PipelineUtils:
                 )
         self.temp_datasets_state[fusion_name] = dataset_1
 
+    def time_window_fuse(self, fusion_name, roles):
+        """Time window fusion (plan Step 5): packs the bike, train and weather
+        datasets into one stream; the JDBC upsert target runs the join on it."""
+        from window_join_stream import ROLES, tag_streams
+
+        missing = [r for r in ROLES if not (roles or {}).get(r)]
+        if missing:
+            raise ValueError(f"time window fusion {fusion_name}: no dataset chosen for {missing}")
+        dfs = {}
+        for role in ROLES:
+            name = roles[role]
+            if name not in self.temp_datasets_state:
+                raise ValueError(f"time window fusion {fusion_name}: dataset {name} not found")
+            dfs[role] = self.temp_datasets_state[name]
+            if not dfs[role].isStreaming:
+                raise ValueError(f"time window fusion {fusion_name}: {name} is not a stream")
+        union, schemas = tag_streams(dfs)
+        self.temp_datasets_state[fusion_name] = union
+        self.time_windows[fusion_name] = schemas
+        print(f"Time window fusion {fusion_name}: {roles}", flush=True)
+
     def export_datasets(self, export_data):
         """
         Export datasets to various formats.
@@ -851,10 +894,7 @@ class PipelineUtils:
                         self.temp_datasets_state[dataset]
                         .writeStream.format("console")
                         .outputMode("append")
-                        .option(
-                            "checkpointLocation",
-                            os.path.join("checkpoint_dir", f"console_{dataset}"),
-                        )
+                        .option("checkpointLocation", self.checkpoint_path(f"console_{dataset}"))
                     )
                 # try:
                 #     query.awaitTermination()
@@ -862,42 +902,63 @@ class PipelineUtils:
                 #     query.stop()
         elif export_data["type"] == "jdbc":
             for dataset in datasets:
-                is_part_of_stream = dataset in export_data["part_of_stream"]
-
-                def device_data_output(df, batch_id):
-                    print("Batch id :", str(batch_id))
-
-                    (
-                        df.write.mode("append")
-                        .format("jdbc")
-                        .option("driver", "org.postgresql.Driver")
-                        .option("url", export_data["jdbc_url"])
-                        .option("dbtable", export_data["jdbc_table_name"])
-                        .option("user", export_data["jdbc_username"])
-                        .option("password", export_data["jdbc_password"])
-                        .save()
-                    )
-
-                    print(df.show())
-
-                if is_part_of_stream:
-                    print("Streaming data to JDBC#########################", flush=True)
-                    queries.append(
-                        self.temp_datasets_state[dataset]
-                        .writeStream.foreachBatch(device_data_output)
-                        .trigger(processingTime="10 seconds")
-                        .option(
-                            "checkpointLocation",
-                            os.path.join("checkpoint_dir", dataset),
-                        )
-                    )
-                    # try:
-                    #     query.awaitTermination()
-                    # except Exception as e:
-                    #     query.stop()
-                else:
-                    device_data_output(self.temp_datasets_state[dataset], 0)
+                queries.extend(self.export_jdbc(export_data, dataset))
         return paths, queries
+
+    def export_jdbc(self, export_data, dataset):
+        """JDBC target for one dataset: append, upsert, or the time window join.
+        Returns the unstarted streaming queries."""
+        from jdbc_upsert import JdbcUpsert
+        from window_join import WindowJoinConfig
+        from window_join_stream import TimeWindowSink
+
+        df = self.temp_datasets_state[dataset]
+        url, user, password = export_data["jdbc_url"], export_data["jdbc_username"], export_data["jdbc_password"]
+        table = self.target_table(export_data["jdbc_table_name"])
+        checkpoint = self.checkpoint_path(dataset)
+        replay = self.mode == "replay"
+        if replay and df.isStreaming:
+            shutil.rmtree(checkpoint, ignore_errors=True)   # a replay run starts clean
+
+        if dataset in self.time_windows:
+            if not df.isStreaming:
+                raise ValueError(f"time window dataset {dataset} must come from streams")
+            cfg = WindowJoinConfig()
+            key = [cfg.driver_key, cfg.driver_time]
+            given = export_data.get("key_columns") or key
+            if not export_data.get("upsert") or sorted(given) != sorted(key):
+                raise ValueError(f"time window dataset {dataset} needs a JDBC target with upsert "
+                                 f"on the table key {', '.join(key)}")
+            sink = TimeWindowSink(self.spark_session_state, self.time_windows[dataset], url, user, password,
+                                  self.state_set(), table, cfg)
+            sink.prepare(clear=replay)
+            print(f"Time window join {dataset} -> {table} (state set {self.state_set()})", flush=True)
+            return [df.writeStream.foreachBatch(sink).option("checkpointLocation", checkpoint)]
+
+        if export_data.get("upsert"):
+            writer = JdbcUpsert(self.spark_session_state, url, user, password, table,
+                                export_data.get("key_columns") or [])
+            writer.ensure_table(df.schema)
+            if replay:
+                writer.clear()
+            if df.isStreaming:
+                return [df.writeStream.foreachBatch(writer).trigger(processingTime="10 seconds")
+                        .option("checkpointLocation", checkpoint)]
+            writer.write(df)
+            return []
+
+        def append_batch(batch_df, batch_id):
+            print("Batch id :", str(batch_id))
+            (batch_df.write.mode("append").format("jdbc").option("driver", "org.postgresql.Driver")
+             .option("url", url).option("dbtable", table).option("user", user)
+             .option("password", password).save())
+
+        if df.isStreaming:
+            print("Streaming data to JDBC", flush=True)
+            return [df.writeStream.foreachBatch(append_batch).trigger(processingTime="10 seconds")
+                    .option("checkpointLocation", checkpoint)]
+        append_batch(df, 0)
+        return []
 
     def test_spark(self):
         """
