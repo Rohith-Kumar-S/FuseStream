@@ -11,9 +11,9 @@ The old repo is at ../datafusion-old. Read it for reference and never edit it.
 
 Branch `step-0-setup`. Long poller run started 2026-12-30 23:34 UTC, planned through Tue 2027-01-05.
 
-Done: Steps 0–4, 5a, 5b, 5c (time window fusion, upsert target, live/replay execute, JDBC login from `.env`).
+Done: Steps 0–4, 5a, 5b, 5c (time window fusion, upsert target, live/replay execute, JDBC login from `.env`), 5d on recorded data (Dec 31 08:00–08:10: max speed, 10x UI and small batches all equal the reference, 0 differences; results in the plan).
 
-Next: 5d (replay proof): first on recorded data, then on the Jan 5 rush hour.
+Next: 5d on the Jan 5 rush hour (after the poller run ends). Check each run with `datafusion/scripts/ref_compare.py` (steps in its docstring). Use `scripts/bench_window_join.py --max-offsets 100` for the small batch run, since the UI can't set the batch size.
 
 Decisions not in the plan:
 - JDBC targets always write to the project PostgreSQL database (login from `.env`). The old Step 0 targets `sales_target_test`, `sales_target_new` and `sales_only` still hold a stored password in MongoDB.

@@ -324,6 +324,19 @@ Measured results to include (Step 5c, Dec 31 data, 60 minutes from 07:30 to 08:3
 2. Time per batch stayed flat while the pending state grew from about 1,700 to 20,736 rows.
 3. The video is recorded at 10x, where each snapshot is written about 5 to 6 s after it arrives, before the next one.
 
+Replay proof to include (Step 5d, Dec 31 data, 10 minutes from 08:00 to 08:10 Boston time, 9,996 messages, compared with the Python reference by `datafusion/scripts/ref_compare.py`):
+
+| Run | Batches | Rows | Only in table | Only in reference | Value differences |
+|---|---|---|---|---|---|
+| Max speed | 1 | 5,760 | 0 | 0 | 0 |
+| 10x, from the UI pipeline | – | 5,760 | 0 | 0 | 0 |
+| Max speed, at most 100 messages per batch | 100 | 5,760 | 0 | 0 | 0 |
+
+1. With small batches every batch held at most 40 MBTA messages, while each MBTA snapshot has 114 to 120 trips, so every snapshot was split across batches.
+2. Drain after the replay ends: 23.7 s at max speed in one batch, 385 s with 100 small batches.
+3. The max speed runs used `datafusion/scripts/bench_window_join.py`, which runs the same join code with the rules written in code, because the UI can't set the batch size.
+4. The Jan 5 weekday rush hour proof is still to be run.
+
 ---
 
 ## Not in this plan
