@@ -26,6 +26,10 @@ CATEGORIES = {
     "ok": ("Neither", (120, 130, 145), None),
 }
 SHARED_MARK = " †"
+MAP_ORDER = {"ok": 0, "wait": 1, "low": 2, "both": 3}   # later is drawn on top
+MAP_RADIUS_M = {"both": 140}                            # stations with both problems drawn larger
+DEFAULT_RADIUS_M = 70
+PRECIPITATION_TEXT = {"none": "no rain or snow"}
 
 
 # ---------- mode and banner ----------
@@ -123,7 +127,8 @@ def summary_line(categories):
 
 
 def view_rows(rows, low_bikes, long_wait):
-    """Rows for the table and map, sorted, each with its category and display text."""
+    """Rows for the table and map, each with its category and display text. Stations
+    low on bikes with a long train wait come first, then the rest by fewest bikes."""
     out = []
     for r in sort_rows(rows):
         cat = category(r, low_bikes, long_wait)
@@ -136,7 +141,22 @@ def view_rows(rows, low_bikes, long_wait):
             "wait_b": wait_cell(r.get("label_1"), r.get("next_train_min_1"), r.get("shared_1")),
             "color": [*CATEGORIES[cat][1], 220 if cat != "ok" else 150],
         })
-    return out
+    return sorted(out, key=lambda r: r["category"] != "both")   # stable: keeps the bike order
+
+
+def map_points(view):
+    """Map points with a radius, ordered so highlighted stations are drawn on top and
+    stations with both problems last of all."""
+    return [{**r, "radius": MAP_RADIUS_M.get(r["category"], DEFAULT_RADIUS_M)}
+            for r in sorted(view, key=lambda r: MAP_ORDER[r["category"]])]
+
+
+def weather_text(view):
+    """'-2.8 °C, no rain or snow' from the first row with a weather value."""
+    w = next((r for r in view if r.get("temp_c") is not None or r.get("precipitation")), {})
+    temp = "–" if w.get("temp_c") is None else f"{w['temp_c']:g}"
+    precip = w.get("precipitation")
+    return f"{temp} °C, {PRECIPITATION_TEXT.get(precip, precip) or 'no precipitation reading'}"
 
 
 # ---------- database ----------

@@ -63,19 +63,15 @@ def snapshot_view():
         return
 
     view = dash.view_rows(rows, low_bikes, long_wait)
-    weather = next((r for r in view if r.get("temp_c") is not None or r.get("precipitation")), {})
     st.markdown(f"**{dash.summary_line([r['category'] for r in view])}** "
-                f"({len(view)} stations shown · weather {weather.get('temp_c', '–')} °C, "
-                f"{weather.get('precipitation') or 'no precipitation reading'})")
+                f"({len(view)} stations shown · weather {dash.weather_text(view)})")
     st.markdown(legend_html(), unsafe_allow_html=True)
 
-    order = {"ok": 0, "wait": 1, "low": 2, "both": 3}   # highlighted points drawn on top
-    points = sorted(view, key=lambda r: order[r["category"]])
-    layer = pdk.Layer("ScatterplotLayer", data=pd.DataFrame(points)[
-                          ["lon", "lat", "color", "station_name", "bikes_available", "docks_available",
+    layer = pdk.Layer("ScatterplotLayer", data=pd.DataFrame(dash.map_points(view))[
+                          ["lon", "lat", "color", "radius", "station_name", "bikes_available", "docks_available",
                            "stop", "wait_a", "wait_b", "flag"]],
-                      get_position="[lon, lat]", get_fill_color="color", get_radius=70,
-                      radius_min_pixels=3, radius_max_pixels=12, pickable=True)
+                      get_position="[lon, lat]", get_fill_color="color", get_radius="radius",
+                      radius_min_pixels=3, radius_max_pixels=20, pickable=True)
     st.pydeck_chart(
         pdk.Deck(layers=[layer], initial_view_state=BOSTON_VIEW, map_style=None,
                  tooltip={"html": "<b>{station_name}</b><br/>{bikes_available} bikes, {docks_available} docks"

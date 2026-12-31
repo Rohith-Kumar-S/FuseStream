@@ -65,15 +65,17 @@ def test_category_low_wait_both_and_limits():
 
 
 def test_view_rows_sorted_with_summary():
-    rows = [row("a", 5), row("b", 0, w0=11.0), row("c", 1, docks=9), row("d", 1, docks=2), row("e", 7, w1=20.0)]
+    rows = [row("a", 5), row("b", 2, w0=11.0), row("c", 1, docks=9), row("d", 1, docks=2), row("e", 7, w1=20.0),
+            row("f", 0, w1=15.0)]
     view = dash.view_rows(rows, 2, 10)
-    assert [r["station_id"] for r in view] == ["b", "c", "d", "a", "e"]   # fewest bikes, then most docks
+    # both problems first (by fewest bikes), then the rest by fewest bikes and most docks
+    assert [r["station_id"] for r in view] == ["f", "b", "c", "d", "a", "e"]
     cats = [r["category"] for r in view]
-    assert cats == ["both", "low", "low", "ok", "wait"]
+    assert cats == ["both", "both", "low", "low", "ok", "wait"]
     assert dash.summary_line(cats) == \
-        "3 stations low on bikes, 1 of them also with a long train wait. 1 other station with a long train wait only."
+        "4 stations low on bikes, 2 of them also with a long train wait. 1 other station with a long train wait only."
     assert dash.summary_line(["ok"]) == "0 stations low on bikes, 0 of them also with a long train wait."
-    assert view[0]["flag"] == "Low on bikes and long train wait" and view[3]["flag"] == ""
+    assert view[0]["flag"] == "Low on bikes and long train wait" and view[4]["flag"] == ""
 
 
 def test_snapshot_sql_only_known_tables():
@@ -81,6 +83,20 @@ def test_snapshot_sql_only_known_tables():
     assert "WHERE" not in dash.snapshot_sql(dash.REPLAY_TABLE, False)
     with pytest.raises(ValueError):
         dash.snapshot_sql("users; drop table x", True)
+
+
+def test_map_draws_both_problems_larger_and_on_top():
+    view = dash.view_rows([row("a", 0, w0=12.0), row("b", 5), row("c", 0), row("d", 5, w1=11.0)], 2, 10)
+    points = dash.map_points(view)
+    assert [p["category"] for p in points] == ["ok", "wait", "low", "both"]   # drawn last = on top
+    radius = {p["category"]: p["radius"] for p in points}
+    assert radius["both"] > radius["low"] == radius["wait"] == radius["ok"]
+
+
+def test_weather_text_names_no_precipitation():
+    assert dash.weather_text([row("a", 1, temp_c=-2.8, precipitation="none")]) == "-2.8 °C, no rain or snow"
+    assert dash.weather_text([row("a", 1, temp_c=None, precipitation="snow")]) == "– °C, snow"
+    assert dash.weather_text([row("a", 1)]) == "– °C, no precipitation reading"
 
 
 # ---------- page on the real tables ----------
